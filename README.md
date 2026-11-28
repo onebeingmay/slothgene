@@ -19,7 +19,8 @@ slothgene serve examples        # web app at http://127.0.0.1:8737
 | **Digest** | 717 enzymes, Type IIS included, with a virtual gel |
 | **Annotation** | three-tier matcher over a library built from your own files |
 | **PCR** | binding-site search, amplicon prediction, Primer3-backed design |
-| **Assembly** | ligation, Gibson and Golden Gate |
+| **Assembly** | ligation, Gibson and Golden Gate, planned across several files |
+| **History** | what was done to a construct, and the lineage it was built from |
 | **Sequencing** | align assemblies, reads or traces to a design and call variants |
 
 Everything is circular-correct: features crossing the origin, digest fragments,
@@ -40,6 +41,37 @@ In the sequence view, drag across bases to select, then **+ primer** to store an
 oligo on the design or **Design primers here** to run Primer3 on that range.
 Pick a results folder from the **reads** menu to draw sequencing beneath the
 reference; click a base to see its chromatogram.
+
+The box above the sequence takes a position (`1200`), a range (`300-420`),
+bases (`GAATTC`, IUPAC codes allowed, both strands) or a feature name; Enter
+steps through the matches. Clicking a feature on a map or in the table selects
+what it covers in every view. Shortcuts: `/` filters the file list, `g` jumps to
+the find box, `Esc` clears the selection, and copy copies the selected bases.
+Edits such as new primers stay in memory until **Save a copy** writes a
+`.slothgene.gb` beside the original.
+
+**Plan a cloning…** opens a workbench that takes its parts from several files
+at once: cut a backbone and an insert with restriction enzymes, join them by
+Gibson, or release them with a Type IIS enzyme for Golden Gate. A backbone with
+no site where you need one can be opened by inverse PCR instead, and the
+primers for any amplified piece come back with the tails that method needs
+already on them. Clicking a feature on a part's map is how you say which piece
+you mean. The preview draws every junction as a duplex with its overhangs, says
+whether two coding sequences meet in one reading frame, and colours which
+stretch of the product came from which part. A planned product can be saved as
+a design of its own, carrying its primers and its parentage with it.
+
+**History** is a timeline of what was done to the construct: each step shows
+where on the molecule it acted and the oligos it used, and a step can be put
+back on the map or its pair loaded into the PCR panel. Beside it a lineage tree
+draws the files the design was assembled from, generation by generation, and
+**Show origins on the map** bands the construct in the colours of the parts
+that made it. **Copy as text** takes the whole record, primers included.
+
+Coding sequences are translated beneath their bars. **Export** downloads the
+sequence as GenBank or FASTA and the map as SVG or PNG. Enzyme boxes suggest
+names as you type; the dividers between panes drag; dark mode follows the
+system.
 
 ## Notes on correctness
 
@@ -67,9 +99,9 @@ A few places where the obvious implementation gives the wrong answer:
 No sequence library is bundled — there is no openly licensed equivalent of
 SnapGene's, and the copies in circulation carry no licence grant. The database
 is assembled on your machine instead, from files you already have
-(`db harvest`), public sets fetched on request (`db fetch fpbase`), and a small
-curated seed. Entries sharing a sequence are merged by label consensus,
-preferring the more specific name.
+(`db harvest`) and public sets fetched on request (`db fetch fpbase`). Entries
+sharing a sequence are merged by label consensus, preferring the more specific
+name.
 
 Built from five plasmids, the matcher recovers 79% of a sixth, unseen one.
 
