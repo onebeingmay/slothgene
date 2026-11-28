@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "slothgene"
+version = "0.1.0"
+description = "A lightweight, open alternative to SnapGene for molecular cloning planning"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+dependencies = [
+    "biopython>=1.83",
+    "primer3-py>=2.0",
+    "numpy>=1.24",
+    "edlib>=1.3.9",
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.27",
+    "python-multipart>=0.0.9",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "pytest-cov"]
+
+[project.urls]
+Source = "https://github.com/onebeingmay/slothgene"
+
+[project.scripts]
+slothgene = "slothgene.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["slothgene*"]
+
+[tool.setuptools.package-data]
+"slothgene.enzymes" = ["data/*.json"]
+"slothgene.annotate" = ["data/*.json"]
+"slothgene.web" = ["static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

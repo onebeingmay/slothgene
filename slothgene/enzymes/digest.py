@@ -1,0 +1,207 @@
+"""Restriction digestion of circular and linear molecules.
+
+The whole correctness story is in one observation: with a staggered cut the
+two strands are severed at *different* positions, so a fragment's Watson and
+Crick intervals are offset from one another.  Slicing each strand
+independently with the same wrap-aware extraction therefore produces correct
+overhangs **and** correct behaviour across the origin, with no special cases
+for either.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import List, Optional, Sequence
+
+from ..seq import coords
+from ..seq.dseq import Dseq
+from ..seq.feature import Feature
+from ..seq.record import Record
+from . import methylation
+from .enzyme import CutSite, Enzyme, find_sites, resolve_all
+
+
+@dataclass
+class Fragment:
+    """One product of a digest, with real ends."""
+
+    seq: Dseq
+    start: int                                  # position in the parent molecule
+    end: int
+    features: List[Feature] = field(default_factory=list)
+    left_cut: Optional[CutSite] = None
+    right_cut: Optional[CutSite] = None
+    parent: str = ""
+
+    def __len__(self) -> int:
+        return len(self.seq.watson)
+
+    @property
+    def is_circular(self) -> bool:
+        return self.seq.circular
+
+    @property
+    def wraps_origin(self) -> bool:
+        return self.start > self.end
+
+    def describe_ends(self) -> str:
+        lk, ls = self.seq.left_end()
+        rk, rs = self.seq.right_end()
+        left = f"{self.left_cut.enzyme.name} {lk}{ls}" if self.left_cut else lk
+        right = f"{self.right_cut.enzyme.name} {rk}{rs}" if self.right_cut else rk
+        return f"{left} .. {right}"
+
+    def __repr__(self) -> str:
+        return f"<Fragment {len(self)} bp [{self.describe_ends()}]>"
+
+
+@dataclass
+class Digest:
+    """The result of cutting a record with one or more enzymes."""
+
+    record: Record
+    enzymes: List[Enzyme]
+    sites: List[CutSite]
+    fragments: List[Fragment]
+    blocked: List[tuple] = field(default_factory=list)   # (CutSite, MethylationCall)
+
+    @property
+    def lengths(self) -> List[int]:
+        return sorted((len(f) for f in self.fragments), reverse=True)
+
+    @property
+    def cut_count(self) -> int:
+        return len(self.sites)
+
+    def __repr__(self) -> str:
+        names = "+".join(e.name for e in self.enzymes)
+        return f"<Digest {names}: {len(self.fragments)} fragments {self.lengths}>"
+
+
+def _lift_features(
+    record: Record, start: int, end: int
+) -> List[Feature]:
+    """Carry features onto a fragment spanning ``[start, end)`` of the parent.
+
+    Each feature is tested in three translated frames so that a feature
+    crossing the origin, an extraction crossing the origin, and both at once
+    are all handled by the same comparison.  Partially covered features are
+    clipped and marked.
+    """
+    n = len(record)
+    length = coords.span_length(start, end, n) if record.circular else end - start
+    out: List[Feature] = []
+    frames = (-n, 0, n) if record.circular else (0,)
+
+    for f in record.features:
+        f_start, f_end = f.span
+        if f.wraps:
+            f_end += n
+        for shift in frames:
+            s, e = f_start + shift, f_end + shift
+            lo, hi = max(s, start), min(e, start + length)
+            if hi <= lo:
+                continue
+            clipped = Feature.from_span(
+                f.name, lo - start, hi - start, max(length, 1),
+                type=f.type, strand=f.strand,
+                qualifiers=dict(f.qualifiers), source=f.source,
+            )
+            if (hi - lo) < (e - s):
+                clipped.qualifiers["slothgene_truncated"] = "true"
+            for seg in clipped.segments:
+                seg.color = f.color
+            out.append(clipped)
+            break
+    return out
+
+
+def digest(
+    record: Record,
+    enzymes: Sequence[str | Enzyme],
+    *,
+    respect_methylation: bool = True,
+    lift_features: bool = True,
+) -> Digest:
+    """Cut ``record`` with ``enzymes``.
+
+    When ``respect_methylation`` is set, sites blocked by the Dam/Dcm state
+    recorded on the molecule are reported separately and do not cut.
+    """
+    resolved = resolve_all(enzymes)
+    sequence = record.sequence
+    n = len(sequence)
+    circular = record.circular
+    dam = bool(record.annotations.get("dam", False))
+    dcm = bool(record.annotations.get("dcm", False))
+
+    sites: List[CutSite] = []
+    blocked: List[tuple] = []
+    for enz in resolved:
+        for site in find_sites(enz, sequence, circular):
+            if respect_methylation:
+                verdict = methylation.call(
+                    enz.name, site.site_start, enz.site_length, sequence,
+                    circular=circular, dam=dam, dcm=dcm,
+                )
+                if not verdict.cuts:
+                    blocked.append((site, verdict))
+                    continue
+            sites.append(site)
+
+    sites.sort(key=lambda c: (c.watson_cut, c.enzyme.name))
+    fragments: List[Fragment] = []
+
+    if not sites:
+        whole = Dseq.from_string(sequence, circular=circular)
+        fragments.append(
+            Fragment(
+                seq=whole, start=0, end=n, parent=record.name,
+                features=list(record.features) if lift_features else [],
+            )
+        )
+        return Digest(record, resolved, sites, fragments, blocked)
+
+    def take(a: int, b: int) -> str:
+        """Forward-strand slice that wraps when the molecule is circular."""
+        if circular:
+            span = coords.span_length(a % n, b % n, n) if (a % n) != (b % n) else n
+            return "".join(sequence[(a + i) % n] for i in range(span))
+        return sequence[a:b]
+
+    if circular:
+        pairs = [(sites[i], sites[(i + 1) % len(sites)]) for i in range(len(sites))]
+    else:
+        boundaries: List[Optional[CutSite]] = [None] + list(sites) + [None]
+        pairs = list(zip(boundaries[:-1], boundaries[1:]))
+
+    for left, right in pairs:
+        w_start = left.watson_cut if left else 0
+        w_end = right.watson_cut if right else n
+        c_start = left.crick_cut if left else 0
+        c_end = right.crick_cut if right else n
+
+        watson = take(w_start, w_end)
+        crick_fwd = take(c_start, c_end)
+        from ..seq.coords import reverse_complement
+        crick = reverse_complement(crick_fwd)
+        ovhg = (left.delta if left else 0)
+
+        features = (
+            _lift_features(record, w_start % n if circular else w_start,
+                           w_end % n if circular else w_end)
+            if lift_features else []
+        )
+        fragments.append(
+            Fragment(
+                seq=Dseq(watson, crick, ovhg),
+                start=w_start % n if circular else w_start,
+                end=w_end % n if circular else w_end,
+                features=features,
+                left_cut=left,
+                right_cut=right,
+                parent=record.name,
+            )
+        )
+
+    return Digest(record, resolved, sites, fragments, blocked)

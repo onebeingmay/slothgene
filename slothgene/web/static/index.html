@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>slothgene</title>
+<link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<header>
+  <h1>sloth<span>gene</span></h1>
+  <div class="meta" id="docname">—</div>
+  <div class="meta" id="docmeta"></div>
+  <div class="meta" style="margin-left:auto" id="root"></div>
+</header>
+
+<div class="layout">
+  <aside class="card">
+    <h2>Workspace</h2>
+    <div class="files" id="files"></div>
+  </aside>
+
+  <main class="card">
+    <div class="tabs">
+      <div class="tab active" data-view="circular">Circular</div>
+      <div class="tab" data-view="linear">Linear</div>
+      <div class="tab" data-view="sequence">Sequence</div>
+      <div style="flex:1"></div>
+      <div class="tab active" data-source="file" title="Features stored in the file">From file</div>
+      <div class="tab" data-source="predicted" title="Features matched against your library">Predicted</div>
+    </div>
+    <div id="mapwrap"><div id="map"></div></div>
+    <div id="seqview" style="display:none"></div>
+  </main>
+
+  <aside style="display:flex;flex-direction:column;gap:14px">
+    <div class="card">
+      <h2>Restriction digest</h2>
+      <input type="text" id="enzymes" placeholder="EcoRI, KpnI" value="EcoRI, KpnI">
+      <div style="margin-top:8px;display:flex;gap:6px">
+        <button id="run-digest">Cut</button>
+      </div>
+      <div id="digest-out" style="margin-top:10px">
+        <div class="empty">No digest run yet.</div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Assembly</h2>
+      <div class="seg">
+        <div class="opt on" data-method="ligation">Ligation</div>
+        <div class="opt" data-method="gibson">Gibson</div>
+        <div class="opt" data-method="golden_gate">Golden Gate</div>
+      </div>
+      <div id="asm-enzyme">
+        <input type="text" id="asm-enzymes" placeholder="AgeI, NheI" value="AgeI, NheI">
+        <label class="chk" style="margin-top:6px">
+          <input type="checkbox" id="asm-cip"> dephosphorylate the backbone (CIP)
+        </label>
+      </div>
+      <div id="asm-parts" style="display:none">
+        <div class="muted" style="font-size:11.5px;margin-bottom:4px">
+          assemble with (ctrl-click for several)</div>
+        <select id="asm-paths" multiple size="4"></select>
+      </div>
+      <div style="margin-top:8px"><button id="run-assemble">Assemble</button></div>
+      <div id="asm-out" style="margin-top:10px">
+        <div class="empty">Plan a join from this design.</div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Sequencing</h2>
+      <div class="muted" style="font-size:11.5px">
+        Compare results against the open design.</div>
+      <div id="seq-folders" style="margin-top:7px"></div>
+      <div id="align-out" style="margin-top:8px"></div>
+    </div>
+    <div class="card">
+      <h2>PCR &amp; primers</h2>
+      <input type="text" id="pcr-f" placeholder="forward primer 5'&rarr;3'">
+      <input type="text" id="pcr-r" placeholder="reverse primer 5'&rarr;3'"
+             style="margin-top:6px">
+      <div style="margin-top:8px;display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+        <button id="run-pcr">Amplify</button>
+        <span class="muted" style="font-size:11.5px">or design for</span>
+        <input type="text" id="design-range" value="316-1266"
+               style="width:92px;padding:4px 6px">
+        <button id="run-design" class="ghost">Design</button>
+      </div>
+      <div id="pcr-out" style="margin-top:10px">
+        <div class="empty">Paste two primers, or design a pair for a region.</div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Annotation</h2>
+      <div class="muted" id="db-stats" style="font-size:12px">&mdash;</div>
+      <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">
+        <button id="run-annotate">Annotate</button>
+        <button id="run-harvest" class="ghost"
+          title="Add this file's features to your library">Teach library</button>
+      </div>
+      <div id="annotate-out" style="margin-top:10px">
+        <div class="empty">Match this sequence against your feature library.</div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Features</h2>
+      <div id="features"></div>
+    </div>
+  </aside>
+</div>
+
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>

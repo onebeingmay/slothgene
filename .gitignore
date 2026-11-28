@@ -1,0 +1,16 @@
+# Environment
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.DS_Store
+
+# Local working data. `example_input/` is where the project was developed
+# against unpublished constructs and sequencing results; the public examples
+# live in `examples/` instead.
+example_input/
+*.slothgene.gb
+
+# The feature database is built on each machine, never committed.
+*.sqlite

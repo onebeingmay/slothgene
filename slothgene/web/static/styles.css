@@ -1,0 +1,151 @@
+:root{
+  --bg:#f7f7f5; --panel:#fff; --ink:#1c1c1a; --muted:#6b6b66; --line:#e2e2dd;
+  --accent:#2f6f4e; --accent-soft:#e8f1ec; --warn:#a8501a; --danger:#9b2c2c;
+  --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,monospace;
+}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  background:var(--bg);color:var(--ink);}
+header{display:flex;align-items:baseline;gap:14px;padding:12px 18px;background:var(--panel);
+  border-bottom:1px solid var(--line);position:sticky;top:0;z-index:10}
+header h1{font-size:15px;margin:0;letter-spacing:-.01em}
+header h1 span{color:var(--accent)}
+header .meta{color:var(--muted);font-size:12.5px}
+.layout{display:grid;grid-template-columns:230px 1fr 330px;gap:14px;padding:14px;align-items:start}
+/* A residue view wants room; the file list can wait. Note the column count
+   must drop to two as well: a display:none child leaves the grid, so keeping
+   three tracks would shift the remaining panes into the wrong ones. */
+.layout.reading{grid-template-columns:1fr 330px}
+.layout.reading > aside:first-child{display:none}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px}
+.card h2{font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);
+  margin:0 0 9px}
+.files{max-height:78vh;overflow:auto;margin:-4px}
+.file{padding:6px 8px;border-radius:5px;cursor:pointer;font-size:12.5px;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis}
+.file:hover{background:var(--accent-soft)}
+.file.active{background:var(--accent);color:#fff}
+.file .fmt{color:var(--muted);font-size:10.5px;margin-left:5px}
+.file.active .fmt{color:#cfe3d8}
+#mapwrap{display:flex;flex-direction:column;align-items:center;gap:6px}
+svg{display:block;max-width:100%}
+.tabs{display:flex;gap:4px;margin-bottom:10px;flex-wrap:wrap}
+.tab{padding:4px 10px;border:1px solid var(--line);border-radius:999px;font-size:12px;
+  cursor:pointer;background:var(--panel)}
+.tab.active{background:var(--accent);color:#fff;border-color:var(--accent)}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th{text-align:left;color:var(--muted);font-weight:600;font-size:11px;text-transform:uppercase;
+  letter-spacing:.05em;padding:4px 6px;border-bottom:1px solid var(--line)}
+td{padding:4px 6px;border-bottom:1px solid var(--line);vertical-align:top}
+tr:last-child td{border-bottom:none}
+tr.row:hover{background:var(--accent-soft);cursor:pointer}
+.swatch{width:9px;height:9px;border-radius:2px;display:inline-block;border:1px solid #0002;
+  margin-right:5px;vertical-align:-1px}
+.mono{font-family:var(--mono);font-size:11.5px}
+.muted{color:var(--muted)}
+.warn{color:var(--warn)}
+.danger{color:var(--danger)}
+.pill{display:inline-block;padding:1px 6px;border-radius:999px;background:var(--accent-soft);
+  color:var(--accent);font-size:10.5px;font-weight:600}
+.pill.grey{background:#eee;color:var(--muted)}
+input,select,button{font:inherit}
+input[type=text]{width:100%;padding:6px 8px;border:1px solid var(--line);border-radius:5px}
+button{padding:6px 12px;border:1px solid var(--accent);background:var(--accent);color:#fff;
+  border-radius:5px;cursor:pointer}
+button.ghost{background:var(--panel);color:var(--ink);border-color:var(--line)}
+button:disabled{opacity:.5;cursor:default}
+.feat-arc{cursor:pointer}
+.feat-arc:hover{filter:brightness(1.12)}
+.lbl{font-size:10.5px;fill:var(--ink)}
+.lbl.dim{fill:var(--muted)}
+.leader{stroke:#b9b9b2;stroke-width:.75;fill:none}
+.tick{stroke:#c9c9c2;stroke-width:1}
+.ticklbl{font-size:9px;fill:var(--muted)}
+.cut{stroke:var(--danger);stroke-width:1.3}
+.cutlbl{font-size:9.5px;fill:var(--danger);font-weight:600}
+#gel{background:#2a2a28;border-radius:5px;padding:8px}
+.band{fill:#e8e8e0}
+.gellbl{font-size:8.5px;fill:#9a9a92}
+.empty{color:var(--muted);font-size:12.5px;padding:18px 4px;text-align:center}
+.flash{background:#fff8ea;border:1px solid #f0dfbe;border-radius:6px;padding:8px 10px;
+  font-size:12px;margin-bottom:9px}
+
+.verdict{display:inline-block;padding:1px 7px;border-radius:999px;font-size:10px;
+  font-weight:700;letter-spacing:.03em;text-transform:uppercase}
+.v-perfect{background:#e3f2e8;color:#1e6b42}
+.v-minor{background:#fff3e0;color:#a8501a}
+.v-structural{background:#fdecec;color:#9b2c2c}
+.v-reads,.v-unaligned{background:#eee;color:var(--muted)}
+.clone{border-bottom:1px solid var(--line);padding:7px 0}
+.clone:last-child{border-bottom:none}
+.clone .nm{font-size:12.5px;font-weight:600}
+.clone .hl{font-size:11.5px;color:var(--muted);margin-top:2px}
+.diff{font-size:11px;margin-top:3px;padding-left:9px;border-left:2px solid var(--line)}
+.diff.fs{border-left-color:var(--danger);color:var(--danger)}
+.diff.art{color:var(--muted)}
+.folder{padding:5px 7px;border-radius:5px;cursor:pointer;font-size:12px}
+.folder:hover{background:var(--accent-soft)}
+.variant-pin{stroke:#9b2c2c;stroke-width:1.6}
+
+.seg{display:flex;gap:3px;margin-bottom:8px}
+.seg .opt{flex:1;text-align:center;padding:4px 0;font-size:11.5px;border:1px solid var(--line);
+  border-radius:5px;cursor:pointer;background:var(--panel)}
+.seg .opt.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+.prod{border-bottom:1px solid var(--line);padding:6px 0;font-size:12px}
+.prod:last-child{border-bottom:none}
+.jn{font-size:11px;color:var(--muted);padding-left:9px;border-left:2px solid var(--line);
+  margin-top:3px}
+.jn.nick{border-left-color:var(--warn);color:var(--warn)}
+.jn.dead{border-left-color:var(--danger);color:var(--danger)}
+.risk{font-size:11.5px;color:var(--warn);margin-top:4px}
+label.chk{font-size:11.5px;color:var(--muted);display:flex;align-items:center;gap:5px}
+select[multiple]{width:100%;font-size:11.5px;border:1px solid var(--line);border-radius:5px;
+  padding:4px}
+
+/* ---- sequence view ---- */
+.sv-toolbar,.sv-status{display:flex;align-items:center;gap:8px;font-size:11.5px;
+  padding:4px 2px}
+.sv-status{border-top:1px solid var(--line);padding-top:7px;margin-top:4px}
+.sv-toolbar select{border:1px solid var(--line);border-radius:4px;padding:1px 4px;
+  margin-left:4px}
+.sv-scroll{height:58vh;overflow-y:auto;overflow-x:hidden;border:1px solid var(--line);
+  border-radius:6px;background:var(--panel)}
+.sv-spacer{position:relative}
+.sv-rows{position:absolute;inset:0}
+.sv-row{position:absolute;left:0;right:0;display:flex;gap:8px;
+  padding:0 10px;align-items:flex-start}
+.sv-num{font-family:var(--mono);font-size:10px;color:var(--muted);width:54px;
+  text-align:right;padding-top:15px;user-select:none;flex:none;
+  white-space:nowrap}
+.sv-num.sv-end{text-align:left}
+.sv-body{flex:none;width:calc(var(--sv-ch, 8px) * var(--sv-per, 60));
+  min-width:0;position:relative}
+.sv-strand{font-family:var(--mono);font-size:var(--sv-font,12.5px);letter-spacing:.04em;
+  white-space:pre;line-height:1.35;cursor:text}
+.sv-strand span{display:inline-block}
+.sv-rev{color:var(--muted)}
+.sv-strand span.sel{background:var(--accent);color:#fff}
+.sv-ticks{font-family:var(--mono);font-size:calc(var(--sv-font,12.5px) * .8);
+  letter-spacing:.04em;white-space:pre;
+  height:11px;color:var(--danger);user-select:none}
+.sv-feats{position:relative;margin-top:3px}
+.sv-feat{position:absolute;top:0;height:13px;border-radius:2px;font-size:9px;
+  line-height:13px;padding:0 3px;overflow:hidden;white-space:nowrap;
+  border:1px solid #0002;color:#1c1c1a}
+.cutmark{color:var(--danger);cursor:help}
+/* Read lanes MUST share the strands' glyph metrics exactly. Scaling the font
+   even slightly makes each column a fraction narrower, and over 60 bases the
+   lane drifts visibly out of register with the sequence above it. */
+.sv-read{font-family:var(--mono);font-size:var(--sv-font,12.5px);
+  letter-spacing:.04em;white-space:pre;line-height:1.25;color:var(--muted)}
+.sv-read span{display:inline-block}
+.sv-read .same{color:#c6c6c0}
+.sv-read .mm{color:#fff;background:var(--danger);font-weight:700;border-radius:1px}
+.sv-read .gapc{color:var(--warn)}
+.sv-read span[data-read]{cursor:pointer}
+.sv-reads-empty{font-size:11px;color:var(--muted)}
+#trace{border:1px solid var(--line);border-radius:6px;background:var(--panel);
+  margin-top:8px;padding:6px 8px}
+#trace .hdr{font-size:11.5px;color:var(--muted);margin-bottom:3px}
+.trace-base{font-family:var(--mono);font-size:10px;fill:var(--ink)}
+.trace-base.mm{fill:var(--danger);font-weight:700}

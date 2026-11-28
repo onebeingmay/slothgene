@@ -1,0 +1,350 @@
+/* Plasmid map rendering.
+ *
+ * Two things here are worth more than the rest put together:
+ *
+ *  - Origin-wrapping features are drawn as two arcs that share one id, one
+ *    label and one hover target, so a feature like `tight TRE promoter`
+ *    (10593..284) reads as a single element rather than two fragments.
+ *
+ *  - Labels are placed by pool-adjacent-violators (isotonic regression).
+ *    It minimises total squared displacement from each label's ideal position
+ *    subject to not overlapping, and because it preserves order, leader lines
+ *    on the same side mathematically cannot cross. That property is what
+ *    makes a dense map read as deliberate rather than homemade.
+ */
+const SVGNS = "http://www.w3.org/2000/svg";
+
+const TYPE_COLOR = {
+  promoter: "#ffffff", enhancer: "#ffffff", terminator: "#ffffff",
+  CDS: "#993366", rep_origin: "#ffff00", protein_bind: "#31849b",
+  primer_bind: "#a020f0", LTR: "#ffe4c4", polyA_signal: "#a6acb3",
+  misc_feature: "#a6acb3", gene: "#993366", intron: "#dddddd",
+  sig_peptide: "#cc99b2", oriT: "#ffff00", mobile_element: "#ffe4c4",
+};
+
+const el = (name, attrs = {}, parent = null) => {
+  const node = document.createElementNS(SVGNS, name);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v !== null && v !== undefined) node.setAttribute(k, v);
+  }
+  if (parent) parent.appendChild(node);
+  return node;
+};
+
+const colorOf = (f) => f.color || TYPE_COLOR[f.type] || "#c8c8c2";
+
+/* White and pale fills need a darker outline or they vanish on paper. */
+function strokeOf(fill) {
+  const { r, g, b } = hexToRgb(fill);
+  return luminance(r, g, b) > 0.72 ? "#9a9a92" : "#00000033";
+}
+function hexToRgb(hex) {
+  const h = (hex || "#cccccc").replace("#", "");
+  const n = h.length === 3 ? h.split("").map((c) => c + c).join("") : h;
+  return { r: parseInt(n.slice(0, 2), 16), g: parseInt(n.slice(2, 4), 16),
+           b: parseInt(n.slice(4, 6), 16) };
+}
+function luminance(r, g, b) {
+  const f = (c) => { c /= 255; return c <= 0.03928 ? c / 12.92
+                                                   : Math.pow((c + 0.055) / 1.055, 2.4); };
+  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+}
+export function textColorOn(fill) {
+  const { r, g, b } = hexToRgb(fill);
+  return luminance(r, g, b) > 0.55 ? "#1c1c1a" : "#ffffff";
+}
+
+/* ---- pool adjacent violators -------------------------------------------
+ * `wanted` must be ascending. Returns placed centres, same order, spaced at
+ * least `h` apart, minimising the sum of squared displacements.
+ */
+export function pav(wanted, h, lo, hi) {
+  const blocks = [];
+  for (const y of wanted) {
+    let block = { sum: y, n: 1 };
+    while (blocks.length) {
+      const prev = blocks[blocks.length - 1];
+      const prevCentre = prev.sum / prev.n;
+      const thisCentre = block.sum / block.n;
+      if (prevCentre + (prev.n * h) / 2 > thisCentre - (block.n * h) / 2) {
+        block = { sum: prev.sum + block.sum, n: prev.n + block.n };
+        blocks.pop();
+      } else break;
+    }
+    blocks.push(block);
+  }
+  const out = [];
+  for (const b of blocks) {
+    let top = b.sum / b.n - (b.n * h) / 2;
+    top = Math.max(lo, Math.min(top, hi - b.n * h));
+    for (let i = 0; i < b.n; i++) out.push(top + h / 2 + i * h);
+  }
+  return out;
+}
+
+/* ---- ring assignment ----------------------------------------------------
+ * Nested features need separate rings. Longest first into the innermost free
+ * ring is the greedy colouring of a circular interval graph; it is not
+ * provably minimal but it is stable and good enough at plasmid densities.
+ */
+function assignRings(features, length) {
+  const rings = [];
+  const placed = new Map();
+  const ordered = [...features].sort((a, b) => b.length - a.length);
+  for (const f of ordered) {
+    const spans = spansOf(f, length);
+    let r = 0;
+    for (;; r++) {
+      if (!rings[r]) { rings[r] = []; }
+      const clash = rings[r].some((o) =>
+        spans.some(([s, e]) => o.some(([s2, e2]) => s < e2 && s2 < e)));
+      if (!clash) { rings[r].push(spans); break; }
+    }
+    placed.set(f, r);
+  }
+  return placed;
+}
+
+/* Normalised, non-wrapping [start,end) pairs in 0-based space. */
+function spansOf(f, length) {
+  return f.segments.map((s) => [s.start - 1, s.end]);
+}
+
+const TAU = Math.PI * 2;
+
+/* Merge neighbouring anchors that name the same feature, keeping one label at
+ * the centre of the run. Returns anchors carrying a `count`. */
+function collapseRepeats(anchors) {
+  const byAngle = [...anchors].sort((a, b) => a.angle - b.angle);
+  const out = [];
+  let run = [];
+  const flush = () => {
+    if (!run.length) return;
+    const mid = run[Math.floor(run.length / 2)];
+    out.push({ ...mid, count: run.length });
+    run = [];
+  };
+  for (const a of byAngle) {
+    if (run.length && run[run.length - 1].f.name === a.f.name) run.push(a);
+    else { flush(); run = [a]; }
+  }
+  flush();
+  return out;
+}
+
+function arcPath(cx, cy, r1, r2, a1, a2, headAngle, pointsForward) {
+  const P = (r, a) => [cx + r * Math.sin(a), cy - r * Math.cos(a)];
+  const large = a2 - a1 > Math.PI ? 1 : 0;
+  const head = Math.min(headAngle, (a2 - a1) * 0.85);
+  const rm = (r1 + r2) / 2;
+  if (pointsForward) {
+    const [x1, y1] = P(r2, a1), [x2, y2] = P(r2, a2 - head);
+    const [xt, yt] = P(rm, a2);
+    const [x3, y3] = P(r1, a2 - head), [x4, y4] = P(r1, a1);
+    return `M${x1},${y1}A${r2},${r2} 0 ${large} 1 ${x2},${y2}L${xt},${yt}` +
+           `L${x3},${y3}A${r1},${r1} 0 ${large} 0 ${x4},${y4}Z`;
+  }
+  const [x1, y1] = P(r2, a1 + head), [x2, y2] = P(r2, a2);
+  const [x3, y3] = P(r1, a2), [x4, y4] = P(r1, a1 + head);
+  const [xt, yt] = P(rm, a1);
+  return `M${x1},${y1}A${r2},${r2} 0 ${large} 1 ${x2},${y2}L${x3},${y3}` +
+         `A${r1},${r1} 0 ${large} 0 ${x4},${y4}L${xt},${yt}Z`;
+}
+
+function niceStep(length) {
+  const target = length / 12;
+  const pow = Math.pow(10, Math.floor(Math.log10(target)));
+  for (const m of [1, 2, 2.5, 5, 10]) if (pow * m >= target) return pow * m;
+  return pow * 10;
+}
+
+export function drawCircular(root, doc, features, cuts = [], opts = {}) {
+  const W = opts.width || 620, H = opts.height || 620;
+  const cx = W / 2, cy = H / 2;
+  const R = Math.min(W, H) / 2 - 104;
+  const ringW = 15, ringGap = 3;
+  const L = doc.length;
+
+  root.innerHTML = "";
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H }, root);
+  const ang = (bp) => (bp / L) * TAU;
+
+  el("circle", { cx, cy, r: R, fill: "none", stroke: "#dededa",
+                 "stroke-width": 1.5 }, svg);
+
+  /* ruler */
+  const step = niceStep(L);
+  for (let bp = 0; bp < L; bp += step) {
+    const a = ang(bp);
+    const [x1, y1] = [cx + (R + 2) * Math.sin(a), cy - (R + 2) * Math.cos(a)];
+    const [x2, y2] = [cx + (R + 8) * Math.sin(a), cy - (R + 8) * Math.cos(a)];
+    el("line", { x1, y1, x2, y2, class: "tick" }, svg);
+    const [tx, ty] = [cx + (R + 17) * Math.sin(a), cy - (R + 17) * Math.cos(a)];
+    const t = el("text", { x: tx, y: ty + 3, class: "ticklbl",
+                           "text-anchor": "middle" }, svg);
+    t.textContent = bp === 0 ? "1" : (bp >= 1000 ? `${Math.round(bp / 1000)}k` : bp);
+  }
+
+  const rings = assignRings(features, L);
+  const labelAnchors = [];
+
+  for (const f of features) {
+    const ring = rings.get(f);
+    const r2 = R - ring * (ringW + ringGap);
+    const r1 = r2 - ringW;
+    const fill = colorOf(f);
+    const group = el("g", { class: "feat-arc", "data-name": f.name }, svg);
+    group.appendChild(el("title")).textContent =
+      `${f.name} · ${f.type} · ${f.length} bp${f.wraps ? " · wraps origin" : ""}`;
+
+    let midBp = null, totalDrawn = 0;
+    for (const [s, e] of spansOf(f, L)) {
+      const a1 = ang(s), a2 = ang(e);
+      const headAngle = Math.min(0.09, 10 / r2);
+      el("path", {
+        d: arcPath(cx, cy, r1, r2, a1, a2, headAngle, f.strand >= 0),
+        fill, stroke: strokeOf(fill), "stroke-width": 0.8,
+      }, group);
+      if (e - s > totalDrawn) { totalDrawn = e - s; midBp = (s + e) / 2; }
+    }
+    labelAnchors.push({ f, angle: ang(midBp), radius: r2, fill });
+    group.addEventListener("click", () => opts.onSelect && opts.onSelect(f));
+  }
+
+  /* amplicon band: a PCR product drawn as an arc just inside the ruler,
+   * so a product crossing the origin reads as one span. */
+  if (opts.amplicon) {
+    const { start, end } = opts.amplicon;
+    const a1 = ang(start - 1);
+    const a2 = ang(end) + (end < start ? TAU : 0);
+    const r = R + 9;
+    const P = (rad, a) => [cx + rad * Math.sin(a), cy - rad * Math.cos(a)];
+    const [x1, y1] = P(r, a1), [x2, y2] = P(r, a2);
+    el("path", {
+      d: `M${x1},${y1}A${r},${r} 0 ${a2 - a1 > Math.PI ? 1 : 0} 1 ${x2},${y2}`,
+      fill: "none", stroke: "#2f6f4e", "stroke-width": 3.5,
+      "stroke-linecap": "round", opacity: 0.85,
+    }, svg);
+  }
+
+  /* variant pins: where a sequencing result differs from the design */
+  for (const variant of opts.variants || []) {
+    const a = ang(variant.start - 1);
+    const [x1, y1] = [cx + (R - 4) * Math.sin(a), cy - (R - 4) * Math.cos(a)];
+    const [x2, y2] = [cx + (R + 14) * Math.sin(a), cy - (R + 14) * Math.cos(a)];
+    const pin = el("line", {
+      x1, y1, x2, y2, class: "variant-pin",
+      "stroke-width": variant.frameshift ? 2.4 : 1.4,
+    }, svg);
+    pin.appendChild(el("title")).textContent =
+      `${variant.start}-${variant.end}${variant.frameshift ? " (frameshift)" : ""}`;
+  }
+
+  /* cut sites */
+  for (const c of cuts) {
+    const a = ang(c.cut - 1);
+    const [x1, y1] = [cx + (R + 1) * Math.sin(a), cy - (R + 1) * Math.cos(a)];
+    const [x2, y2] = [cx + (R + 26) * Math.sin(a), cy - (R + 26) * Math.cos(a)];
+    el("line", { x1, y1, x2, y2, class: "cut" }, svg);
+    const [tx, ty] = [cx + (R + 34) * Math.sin(a), cy - (R + 34) * Math.cos(a)];
+    const t = el("text", { x: tx, y: ty + 3, class: "cutlbl",
+                           "text-anchor": a > Math.PI ? "end" : "start" }, svg);
+    t.textContent = `${c.enzyme} ${c.cut}`;
+  }
+
+  /* Tandem repeats would otherwise fight over a few degrees of arc: the
+   * example plasmid has seven identical tet operators inside ~200 bp. Collapse
+   * a run of same-named neighbours into one label that states the count. */
+  const grouped = collapseRepeats(labelAnchors);
+
+  /* labels: split left/right, then PAV each side independently */
+  const labelR = R + (cuts.length ? 46 : 24);
+  const lineH = 13;
+  for (const side of ["right", "left"]) {
+    const picked = grouped.filter((a) => {
+      const onRight = Math.sin(a.angle) >= 0;
+      return side === "right" ? onRight : !onRight;
+    });
+    picked.sort((a, b) => (cy - labelR * Math.cos(a.angle))
+                        - (cy - labelR * Math.cos(b.angle)));
+    const wanted = picked.map((a) => cy - labelR * Math.cos(a.angle));
+    const placed = pav(wanted, lineH, 12, H - 12);
+
+    picked.forEach((anchor, i) => {
+      const y = placed[i];
+      const x = side === "right" ? W - 8 : 8;
+      const elbowX = side === "right" ? W - 74 : 74;
+      const [sx, sy] = [cx + (anchor.radius + 3) * Math.sin(anchor.angle),
+                        cy - (anchor.radius + 3) * Math.cos(anchor.angle)];
+      const [mx, my] = [cx + (labelR - 4) * Math.sin(anchor.angle),
+                        cy - (labelR - 4) * Math.cos(anchor.angle)];
+      el("path", { d: `M${sx},${sy}L${mx},${my}L${elbowX},${y}`,
+                   class: "leader" }, svg);
+      const t = el("text", { x, y: y + 3, class: "lbl",
+                             "text-anchor": side === "right" ? "end" : "start" }, svg);
+      t.textContent = anchor.f.name.length > 24
+        ? anchor.f.name.slice(0, 23) + "…" : anchor.f.name;
+      t.appendChild(el("title")).textContent = anchor.f.name;
+    });
+  }
+
+  /* centre caption */
+  const name = el("text", { x: cx, y: cy - 4, "text-anchor": "middle",
+                            "font-size": 13, "font-weight": 600 }, svg);
+  name.textContent = doc.name.length > 26 ? doc.name.slice(0, 25) + "…" : doc.name;
+  const sub = el("text", { x: cx, y: cy + 14, "text-anchor": "middle",
+                           "font-size": 11, fill: "#6b6b66" }, svg);
+  sub.textContent = `${doc.length.toLocaleString()} bp · ` +
+    `${doc.circular ? "circular" : "linear"} · ${(doc.gc * 100).toFixed(1)}% GC`;
+  return svg;
+}
+
+export function drawLinear(root, doc, features, cuts = [], opts = {}) {
+  const W = opts.width || 620, padX = 16;
+  const L = doc.length;
+  const rings = assignRings(features, L);
+  const maxRing = Math.max(0, ...rings.values());
+  const rowH = 15, top = 34;
+  const H = top + (maxRing + 1) * rowH + 18;
+
+  root.innerHTML = "";
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H }, root);
+  const X = (bp) => padX + (bp / L) * (W - 2 * padX);
+
+  el("line", { x1: padX, y1: top - 10, x2: W - padX, y2: top - 10,
+               stroke: "#dededa", "stroke-width": 1.5 }, svg);
+  const step = niceStep(L);
+  for (let bp = 0; bp <= L; bp += step) {
+    el("line", { x1: X(bp), y1: top - 14, x2: X(bp), y2: top - 10, class: "tick" }, svg);
+    const t = el("text", { x: X(bp), y: top - 18, class: "ticklbl",
+                           "text-anchor": "middle" }, svg);
+    t.textContent = bp >= 1000 ? `${Math.round(bp / 1000)}k` : bp;
+  }
+
+  for (const f of features) {
+    const y = top + rings.get(f) * rowH;
+    const fill = colorOf(f);
+    const g = el("g", { class: "feat-arc" }, svg);
+    g.appendChild(el("title")).textContent = `${f.name} · ${f.length} bp`;
+    for (const [s, e] of spansOf(f, L)) {
+      const x1 = X(s), x2 = Math.max(X(e), X(s) + 1.5);
+      const head = Math.min(5, x2 - x1);
+      const d = f.strand >= 0
+        ? `M${x1},${y}L${x2 - head},${y}L${x2},${y + 5}L${x2 - head},${y + 10}L${x1},${y + 10}Z`
+        : `M${x2},${y}L${x1 + head},${y}L${x1},${y + 5}L${x1 + head},${y + 10}L${x2},${y + 10}Z`;
+      el("path", { d, fill, stroke: strokeOf(fill), "stroke-width": 0.7 }, g);
+      if (x2 - x1 > 46) {
+        const t = el("text", { x: (x1 + x2) / 2, y: y + 7.5, class: "lbl",
+                               "text-anchor": "middle",
+                               fill: textColorOn(fill), "font-size": 9 }, g);
+        t.textContent = f.name.length > 18 ? f.name.slice(0, 17) + "…" : f.name;
+      }
+    }
+    g.addEventListener("click", () => opts.onSelect && opts.onSelect(f));
+  }
+  for (const c of cuts) {
+    el("line", { x1: X(c.cut - 1), y1: top - 14, x2: X(c.cut - 1), y2: H - 6,
+                 class: "cut" }, svg);
+  }
+  return svg;
+}
