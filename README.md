@@ -1,6 +1,6 @@
 # slothgene
 
-A lightweight, open alternative to SnapGene for molecular cloning planning.
+A lightweight tool for molecular cloning planning.
 
 ```bash
 slothgene serve examples           # local web app: plasmid maps + digests
