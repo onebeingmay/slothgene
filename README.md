@@ -112,7 +112,7 @@ assembly work.
 ## Checking a clone
 
 ```bash
-slothgene align pCW_dCas9_BFP.dna results/*.fasta
+slothgene align my-plasmid.dna results/*.fasta
 ```
 
 A circular assembly arrives at an arbitrary rotation and may be reverse
