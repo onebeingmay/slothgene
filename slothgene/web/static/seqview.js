@@ -12,6 +12,8 @@
  * or a BAC alike.
  */
 
+import { textColorOn } from "./map.js";
+
 const COMPLEMENT = { A: "T", C: "G", G: "C", T: "A", N: "N" };
 const complement = (b) => COMPLEMENT[b] || "N";
 
@@ -24,6 +26,32 @@ function wrapSpans(start, end, length) {
   return [[start, length], [0, end - length]];
 }
 
+/* IUPAC codes as character classes, so a search for a recognition site with
+   degenerate positions (GGTCTCN, CACNNNNGTG) finds what an enzyme would. */
+const IUPAC = {
+  A: "A", C: "C", G: "G", T: "T", U: "T", R: "[AG]", Y: "[CT]", S: "[CG]",
+  W: "[AT]", K: "[GT]", M: "[AC]", B: "[CGT]", D: "[AGT]", H: "[ACT]",
+  V: "[ACG]", N: "[ACGT]",
+};
+const IUPAC_COMPLEMENT = {
+  A: "T", C: "G", G: "C", T: "A", U: "A", R: "Y", Y: "R", S: "S", W: "W",
+  K: "M", M: "K", B: "V", V: "B", D: "H", H: "D", N: "N",
+};
+
+/* The standard genetic code, in TCAG order. */
+const CODONS = "FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG";
+const CODON_DIGIT = { T: 0, C: 1, A: 2, G: 3 };
+function translate(cds) {
+  let protein = "";
+  for (let i = 0; i + 3 <= cds.length; i += 3) {
+    const [a, b, c] = [cds[i], cds[i + 1], cds[i + 2]].map((x) => CODON_DIGIT[x]);
+    protein += a === undefined || b === undefined || c === undefined
+      ? "X" : CODONS[a * 16 + b * 4 + c];
+  }
+  return protein;
+}
+console.assert(translate("ATGGCCTGGTAANN") === "MAW*", "codon table is out of order");
+
 const TYPE_COLOR = {
   promoter: "#ffffff", enhancer: "#ffffff", terminator: "#ffffff",
   CDS: "#993366", rep_origin: "#ffff00", protein_bind: "#31849b",
@@ -32,29 +60,46 @@ const TYPE_COLOR = {
 };
 
 export class SequenceView {
-  constructor(host, { onSelect, onReadClick, onAddPrimer } = {}) {
+  constructor(host, { onSelect, onReadClick, onAddPrimer, onContextMenu, onCopy } = {}) {
     this.host = host;
     this.onSelect = onSelect || (() => {});
     this.onReadClick = onReadClick || (() => {});
     this.onAddPrimer = onAddPrimer || (() => {});
+    this.onContextMenu = onContextMenu || (() => {});
+    this.onCopy = onCopy || (() => {});
+    this.circular = false;          // set by the caller before load()
+    this._hits = [];                // what the find box last matched
+    this._hitIndex = -1;
+    this._hitQuery = null;
+    this._proteins = new WeakMap();   // CDS feature -> its translation
     this.perRow = 60;
     this.rowWidth = "auto";
     this.sequence = "";
     this.features = [];
     this.cuts = [];
+    this.primers = [];              // located oligos, drawn as arrows
+    this.primerLanes = 0;
     this.reads = [];                // ReadTrack payloads from /api/reads
     this.readRows = 0;
     this.activeRead = null;
     this.selection = null;          // {start, end} 0-based half-open
     this._anchor = null;
-    this._rowHeight = 86;
+    this._size = 13;
+    this._tops = new Float64Array(1);   // where each row starts, plus the total
     this._build();
   }
 
   _build() {
     this.host.innerHTML = `
       <div class="sv-toolbar">
-        <span class="sv-pos muted">—</span>
+        <span class="sv-pos muted" title="Position under the pointer">—</span>
+        <span class="sv-find">
+          <input type="search" class="sv-find-input" autocomplete="off"
+            spellcheck="false" aria-label="Go to a position or find a sequence"
+            placeholder="Go to: position, range, bases or feature  ( g )"
+            title="A position, a range, bases (IUPAC codes allowed, both strands) or a feature name. Enter for the next match, Shift+Enter for the previous.">
+          <span class="sv-find-count muted"></span>
+        </span>
         <label class="muted">reads
           <select class="sv-reads"><option value="">none</option></select></label>
         <span style="flex:1"></span>
@@ -67,13 +112,15 @@ export class SequenceView {
       </div>
       <div class="sv-scroll"><div class="sv-spacer"><div class="sv-rows"></div></div></div>
       <div id="trace" style="display:none"></div>
-      <div class="sv-status"><span class="sv-sel muted">Drag across the sequence to select.</span>
-        <span style="flex:1"></span>
-        <button class="ghost sv-primer-f" disabled
-          title="Make the selection a forward primer">+ primer &rarr;</button>
-        <button class="ghost sv-primer-r" disabled
-          title="Make the reverse complement a primer">+ primer &larr;</button>
-        <button class="ghost sv-design" disabled>Design primers here</button></div>`;
+      <div class="sv-status"><span class="sv-sel muted"></span>
+        <button class="ghost sm sv-copy" disabled
+          title="Copy the selected bases">Copy</button>
+        <button class="ghost sm sv-primer-f" disabled
+          title="Make the selection a forward primer (select 15-60 bases)">+ primer &rarr;</button>
+        <button class="ghost sm sv-primer-r" disabled
+          title="Make the reverse complement a primer (select 15-60 bases)">+ primer &larr;</button>
+        <button class="ghost sm sv-design" disabled
+          title="Design a primer pair around the selection (select at least 60 bases)">Design primers here</button></div>`;
     this.scroll = this.host.querySelector(".sv-scroll");
     this.spacer = this.host.querySelector(".sv-spacer");
     this.rows = this.host.querySelector(".sv-rows");
@@ -83,6 +130,22 @@ export class SequenceView {
     this.readPicker = this.host.querySelector(".sv-reads");
     this.primerF = this.host.querySelector(".sv-primer-f");
     this.primerR = this.host.querySelector(".sv-primer-r");
+    this.copyButton = this.host.querySelector(".sv-copy");
+    this.findInput = this.host.querySelector(".sv-find-input");
+    this.findCount = this.host.querySelector(".sv-find-count");
+
+    this.copyButton.addEventListener("click", () => {
+      if (this.selection) this.onCopy(this.selection);
+    });
+    this.findInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); this.find(e.shiftKey ? -1 : 1); }
+      if (e.key === "Escape") this.findInput.blur();
+    });
+    this.findInput.addEventListener("input", () => {
+      this._hitQuery = null;
+      this.findCount.textContent = "";
+      this.findCount.classList.remove("warn");
+    });
 
     this.scroll.addEventListener("scroll", () => this._paint());
     /* The row must always fit the pane: clipping a sequence view silently
@@ -97,6 +160,11 @@ export class SequenceView {
     /* Selection: anchor on mousedown, extend while dragging. Listening on the
      * container rather than each base keeps this O(1) in the number of bases. */
     this.rows.addEventListener("mousedown", (e) => {
+      /* Only the primary button starts a selection.  A right-click (which is
+         ctrl-click on a Mac) is on its way to the context menu, and anchoring
+         a new selection under it would throw away the very thing the menu is
+         about to act on. */
+      if (e.button !== 0 || e.ctrlKey) return;
       const index = this._indexFrom(e.target);
       if (index === null) return;
       e.preventDefault();
@@ -125,7 +193,49 @@ export class SequenceView {
     this.primerR.addEventListener("click", () => {
       if (this.selection) this.onAddPrimer(this.selection, -1);
     });
+    /* Right-click is where a cloning tool keeps its verbs: what you do next
+       depends on what sits under the pointer, not on a toolbar somewhere. */
+    this.rows.addEventListener("contextmenu", (e) => {
+      const arrow = e.target.closest("[data-primer]");
+      const index = this._indexFrom(e.target.closest("span[data-i]"));
+      const sel = this.selection;
+      let info = null;
+      if (arrow) {
+        info = { kind: "primer", name: arrow.dataset.primer,
+                 start: Number(arrow.dataset.start),
+                 end: Number(arrow.dataset.end),
+                 /* What the oligo itself reads, and which way round it
+                    sits: an arrow that wraps the origin cannot be sliced
+                    back off the forward strand at all. */
+                 strand: arrow.classList.contains("rev") ? -1 : 1,
+                 sequence: arrow.dataset.seq || "" };
+      } else if (sel && index !== null && index >= sel.start && index < sel.end) {
+        info = { kind: "selection", start: sel.start, end: sel.end };
+      }
+      if (!info) return;              // nothing of ours: leave the page menu
+      e.preventDefault();
+      this.onContextMenu(info, e.clientX, e.clientY);
+    });
+
     this.rows.addEventListener("click", (e) => {
+      const arrow = e.target.closest("[data-primer]");
+      if (arrow) {
+        /* Clicking a primer selects what it anneals to, so the stats line
+           and the map both move to it. */
+        const start = Number(arrow.dataset.start) - 1;
+        const end = Number(arrow.dataset.end);
+        /* An oligo binding across the origin ends before it starts; the
+           selection cannot wrap, so it runs to the end of the molecule. */
+        const stop = end <= start ? this.sequence.length : end;
+        if (stop > start) {
+          this._setSelection(start, stop);
+          this.onSelect(this.selection);
+        }
+        this.selLabel.innerHTML = arrow.title.split("\n")
+          .map((line, i) => (i ? `<span class="muted">${line}</span>` : `<b>${line}</b>`))
+          .join(" \u00b7 ");
+        return;
+      }
       const cell = e.target.closest("[data-read]");
       if (!cell) return;
       this.activeRead = cell.dataset.read;
@@ -143,7 +253,109 @@ export class SequenceView {
     this.features = features;
     this.cuts = cuts;
     this.selection = null;
+    this._hitQuery = null;
+    this.findCount.textContent = "";
     this._updateStatus();
+    this._fit();
+  }
+
+  /* The find box: a position, a range, bases or a feature name.  One box
+     rather than four, because the question is always "take me there". */
+  find(step = 1) {
+    const query = this.findInput.value.trim();
+    const say = (text, bad = false) => {
+      this.findCount.textContent = text;
+      this.findCount.classList.toggle("warn", bad);
+    };
+    if (!query || !this.sequence) { say(""); return; }
+    const n = this.sequence.length;
+
+    const range = /^(\d[\d,]*)(?:\s*(?:-|\.\.|:|\u2013)\s*(\d[\d,]*))?$/.exec(query);
+    if (range) {
+      const from = Number(range[1].replace(/,/g, ""));
+      const to = range[2] ? Number(range[2].replace(/,/g, "")) : from;
+      if (from < 1 || to > n || to < from) {
+        say(`1\u2013${n.toLocaleString()} only`, true);
+        return;
+      }
+      say("");
+      this.select(from - 1, to);
+      this.onSelect(this.selection);
+      return;
+    }
+
+    if (query !== this._hitQuery) {
+      this._hits = this._search(query);
+      this._hitQuery = query;
+      this._hitIndex = step > 0 ? -1 : 0;
+    }
+    if (!this._hits.length) { say("no match", true); return; }
+    const count = this._hits.length;
+    this._hitIndex = (this._hitIndex + step + count) % count;
+    const hit = this._hits[this._hitIndex];
+    say(`${this._hitIndex + 1} of ${count}`);
+    this.select(hit.start, hit.end);
+    this.onSelect(this.selection);
+  }
+
+  _search(query) {
+    const n = this.sequence.length;
+    const letters = query.toUpperCase().replace(/\s+/g, "");
+    const hits = [];
+    /* Feature names are made of letters too.  CMV, RBS, MCS, CAT and BGH
+       all read as degenerate three-base motifs, and the hundreds of places
+       those match drown the one thing the person was looking for -- so the
+       names are answered first, and the motif hits follow. */
+    const needle = query.toLowerCase().trim();
+    const named = [];
+    for (const f of needle ? [...this.features, ...this.primers] : []) {
+      if (!String(f.name || "").toLowerCase().includes(needle)) continue;
+      const parts = f.segments && f.segments.length ? f.segments : [f];
+      const start = parts[0].start;
+      /* A primer that binds across the origin ends before it starts; the
+         selection cannot wrap, so it is shown to the end of the molecule. */
+      const last = parts[parts.length - 1].end;
+      const end = f.wraps || last < start ? n : last;
+      if (!start || end < start) continue;
+      named.push({ start: start - 1, end });
+    }
+    if (/^[ACGTURYSWKMBDHVN]+$/.test(letters) && letters.length <= n) {
+      /* A circular molecule is searched past its last base, so a site that
+         straddles the origin is still found; the selection cannot wrap, so
+         such a hit is shown up to the end. */
+      const text = this.circular
+        ? this.sequence + this.sequence.slice(0, letters.length - 1)
+        : this.sequence;
+      const pattern = (s) => [...s].map((c) => IUPAC[c]).join("");
+      const reverse = [...letters].reverse().map((c) => IUPAC_COMPLEMENT[c]).join("");
+      const seen = new Set();
+      for (const probe of reverse === letters ? [letters] : [letters, reverse]) {
+        const finder = new RegExp(`(?=${pattern(probe)})`, "gi");
+        let m;
+        while ((m = finder.exec(text)) !== null) {
+          if (!seen.has(m.index)) {
+            seen.add(m.index);
+            hits.push({ start: m.index, end: Math.min(n, m.index + letters.length) });
+          }
+          finder.lastIndex = m.index + 1;
+        }
+      }
+    }
+    hits.sort((a, b) => a.start - b.start);
+    named.sort((a, b) => a.start - b.start);
+    return named.concat(hits);
+  }
+
+  focusFind() {
+    this.findInput.focus();
+    this.findInput.select();
+  }
+
+  /* Primers are drawn above the sequence rather than among the features:
+     an oligo is a thing you ordered, not an annotation of the plasmid, and
+     SnapGene puts them there for the same reason. */
+  setPrimers(primers) {
+    this.primers = (primers || []).filter((p) => p.start && p.end);
     this._fit();
   }
 
@@ -161,8 +373,17 @@ export class SequenceView {
 
   select(start, end) {
     this._setSelection(start, end);
-    const row = Math.floor(start / this.perRow);
-    this.scroll.scrollTop = row * this._rowHeight;
+    const row = Math.min(Math.floor(start / this.perRow), this._tops.length - 1);
+    /* Leave a little of the previous row showing: a selection jammed against
+       the top edge looks like the start of the molecule. */
+    this.scroll.scrollTop = Math.max(0, this._tops[row] - 24);
+    this._paint();
+  }
+
+  clearSelection() {
+    this.selection = null;
+    this._updateStatus();
+    this._applySelection();
   }
 
   _setSelection(start, end) {
@@ -193,8 +414,10 @@ export class SequenceView {
     const oligo = Boolean(sel) && span >= 15 && span <= 60;
     this.primerF.disabled = !oligo;
     this.primerR.disabled = !oligo;
+    this.copyButton.disabled = !sel;
     if (!sel) {
-      this.selLabel.textContent = "Drag across the sequence to select.";
+      this.selLabel.textContent =
+        "Drag across the sequence to select \u00b7 right-click a selection or a primer for more.";
       return;
     }
     const slice = this.sequence.slice(sel.start, sel.end);
@@ -251,25 +474,105 @@ export class SequenceView {
     this.host.style.setProperty("--sv-font", `${size.toFixed(2)}px`);
     this.host.style.setProperty("--sv-ch", `${advance.toFixed(4)}px`);
     this.host.style.setProperty("--sv-per", String(this.perRow));
-    const featureLanes = this.sequence ? this._maxFeatureLanes() : 1;
-    this._rowHeight = Math.round(
-      size * 3.4 + 19 + featureLanes * 15 + this.readRows * (size * 1.3));
+    this._size = size;
+    this._measureRows();
     this._layout();
   }
 
-  _maxFeatureLanes() {
-    let most = 1;
-    for (let from = 0; from < this.sequence.length; from += this.perRow) {
-      this._featureSpans(from, Math.min(from + this.perRow, this.sequence.length));
-      most = Math.max(most, this._featureLanes || 1);
+  /* Each row is as tall as what it carries.  Giving every row the height of
+     the busiest one is simpler, but one stretch with four stacked features
+     then spreads the whole plasmid out to a few lines per screen.  The tops
+     are summed once here so scrolling stays a binary search. */
+  _measureRows() {
+    const n = this.sequence.length;
+    const count = Math.ceil(n / this.perRow);
+    const tops = new Float64Array(count + 1);
+    const base = this._size * 3.4 + 19 + this.readRows * (this._size * 1.3);
+    for (let row = 0; row < count; row++) {
+      const from = row * this.perRow;
+      const to = Math.min(from + this.perRow, n);
+      this._featureSpans(from, to);
+      this._primerSpans(from, to);
+      tops[row + 1] = tops[row] + Math.round(
+        base + this._featureLanes * 15 + this._primerRowLanes * 16);
     }
-    return most;
+    this._tops = tops;
+  }
+
+  _rowAt(offset) {
+    const tops = this._tops;
+    let lo = 0, hi = tops.length - 1;
+    while (lo < hi - 1) {
+      const mid = (lo + hi) >> 1;
+      if (tops[mid] <= offset) lo = mid; else hi = mid;
+    }
+    return lo;
+  }
+
+  /* Where each primer falls on one row, packed so overlapping oligos -- a
+     forward and a reverse primer sharing a junction -- both stay readable. */
+  _primerSpans(from, to) {
+    const n = this.sequence.length;
+    const out = [];
+    for (const p of this.primers) {
+      const s0 = p.start - 1;
+      const e0 = p.end > s0 ? p.end : p.end + n;
+      for (const [a, b] of wrapSpans(s0, e0, n)) {
+        if (b <= from || a >= to) continue;
+        out.push({
+          primer: p, start: Math.max(a, from), end: Math.min(b, to),
+          length: b - a, head: p.strand < 0 ? a >= from : b <= to,
+        });
+      }
+    }
+    out.sort((a, b) => b.length - a.length);
+    const lanes = [];
+    for (const item of out) {
+      let lane = 0;
+      for (; ; lane++) {
+        if (!lanes[lane]) { lanes[lane] = []; }
+        if (lanes[lane].every((o) => item.start >= o.end || o.start >= item.end)) {
+          lanes[lane].push(item);
+          break;
+        }
+      }
+      item.lane = lane;
+    }
+    this._primerRowLanes = lanes.length;
+    return out;
   }
 
   _layout() {
-    const rowCount = Math.ceil(this.sequence.length / this.perRow);
-    this.spacer.style.height = `${rowCount * this._rowHeight}px`;
+    this.spacer.style.height = `${this._tops[this._tops.length - 1]}px`;
     this._paint();
+  }
+
+  /* A CDS read in its own frame: its translated segments joined, and turned
+     round for the reverse strand. */
+  _protein(f) {
+    let hit = this._proteins.get(f);
+    if (!hit) {
+      /* `translated` is a SnapGene flag.  Every GenBank file, and every
+         feature we build ourselves, leaves it false -- so honouring it on
+         its own means no file but a .dna ever shows a protein. */
+      const explicit = f.segments.some((s) => s.translated === true);
+      const offsets = new Map();
+      let cds = "";
+      for (const seg of f.segments) {
+        if (explicit && !seg.translated) continue;
+        offsets.set(seg, cds.length);
+        cds += this.sequence.slice(seg.start - 1, seg.end).toUpperCase();
+      }
+      const total = cds.length;
+      if (f.strand < 0) cds = [...cds].reverse().map(complement).join("");
+      /* A CDS clipped at the start of the file says where its frame picks
+         up; ignoring that translates two thirds of them out of frame. */
+      const from = Math.max(0, (Number(
+        f.qualifiers && f.qualifiers.codon_start) || 1) - 1);
+      hit = { aa: translate(cds.slice(from)), total, offsets, from };
+      this._proteins.set(f, hit);
+    }
+    return hit;
   }
 
   /* Features that overlap need their own sub-lanes. Drawing them all at the
@@ -287,6 +590,12 @@ export class SequenceView {
           name: f.name, strand: f.strand,
           color: seg.color || f.color || TYPE_COLOR[f.type] || "#c8c8c2",
         });
+        /* The translation rides in a lane of its own, the same length as
+           its bar so the packing below puts it directly underneath. */
+        if (f.type === "CDS" && this._protein(f).offsets.has(seg)) {
+          out.push({ start: Math.max(s, from), end: Math.min(e, to),
+                     length: e - s, aa: f, seg });
+        }
       }
     }
     // Longest first into the lowest free lane: short features end up on top,
@@ -310,10 +619,10 @@ export class SequenceView {
 
   _paint() {
     if (!this.sequence) { this.rows.innerHTML = ""; return; }
-    const total = Math.ceil(this.sequence.length / this.perRow);
-    const first = Math.max(0, Math.floor(this.scroll.scrollTop / this._rowHeight) - 2);
-    const visible = Math.ceil(this.scroll.clientHeight / this._rowHeight) + 4;
-    const last = Math.min(total, first + visible);
+    const total = this._tops.length - 1;
+    const first = Math.max(0, this._rowAt(this.scroll.scrollTop) - 2);
+    const last = Math.min(total, this._rowAt(
+      this.scroll.scrollTop + this.scroll.clientHeight) + 3);
 
     const cutAt = new Map();
     for (const c of this.cuts) {
@@ -326,7 +635,8 @@ export class SequenceView {
     for (let row = first; row < last; row++) {
       const from = row * this.perRow;
       const to = Math.min(from + this.perRow, this.sequence.length);
-      const top = row * this._rowHeight;
+      const top = this._tops[row];
+      const height = this._tops[row + 1] - top;
 
       let top_ = "", bottom = "", ticks = "";
       for (let i = from; i < to; i++) {
@@ -335,7 +645,7 @@ export class SequenceView {
         bottom += `<span data-i="${i}">${complement(base)}</span>`;
         const marks = cutAt.get(i);
         ticks += marks
-          ? `<span class="cutmark" title="${marks.join(", ")}">▼</span>`
+          ? `<span class="cutmark" title="${esc(marks.join(", "))}">▼</span>`
           : `<span> </span>`;
       }
 
@@ -345,11 +655,57 @@ export class SequenceView {
       const bars = spans.map((f) => {
         const left = (f.start - from) / this.perRow * 100;
         const width = (f.end - f.start) / this.perRow * 100;
+        if (f.aa) {
+          /* One letter under the middle base of each codon. */
+          const { aa, total, offsets, from } = this._protein(f.aa);
+          let letters = "";
+          for (let i = f.start; i < f.end; i++) {
+            const along = offsets.get(f.seg) + i - (f.seg.start - 1);
+            const at = (f.aa.strand < 0 ? total - 1 - along : along) - from;
+            letters += at >= 0 && at % 3 === 1
+              ? (aa[(at - 1) / 3] || " ") : " ";
+          }
+          return `<div class="sv-aa" style="left:${left}%;top:${
+            (f.lane || 0) * laneHeight}px"
+            title="${esc(f.aa.name)} translation">${letters}</div>`;
+        }
         const arrow = f.strand < 0 ? "\u25c0 " : "";
         const tail = f.strand < 0 ? "" : " \u25b6";
+        /* Names and colours come out of the file, which may not be ours. */
+        const fill = /^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(f.color || "")
+          ? f.color : "#c8c8c2";
         return `<div class="sv-feat" style="left:${left}%;width:${width}%;
-          top:${(f.lane || 0) * laneHeight}px;background:${f.color}"
-          title="${f.name}">${arrow}${f.name}${tail}</div>`;
+          top:${(f.lane || 0) * laneHeight}px;background:${fill};
+          color:${textColorOn(fill)}"
+          title="${esc(f.name)}">${arrow}${esc(f.name)}${tail}</div>`;
+      }).join("");
+
+      /* Primers: an outlined arrow over the bases it anneals to, pointing
+       * the way it extends.  The name rides inside the arrow while it fits,
+       * because a label on its own line costs a row of height per primer. */
+      const primerSpans = this._primerSpans(from, to);
+      const primerHeight = (this._primerRowLanes || 0) * 16;
+      const arrows = primerSpans.map((p) => {
+        const left = (p.start - from) / this.perRow * 100;
+        const width = (p.end - p.start) / this.perRow * 100;
+        const forward = p.primer.strand >= 0;
+        const span = `${p.primer.start.toLocaleString()}..${p.primer.end.toLocaleString()}`;
+        const detail = [
+          `${p.primer.name}`,
+          p.primer.sequence ? `5'-${p.primer.sequence}-3'` : "",
+          p.primer.length ? `${p.primer.length}-mer` : "",
+          p.primer.gc !== undefined ? `${Math.round(p.primer.gc * 100)}% GC` : "",
+          p.primer.tm ? `Tm ${p.primer.tm}\u00b0C over ${p.primer.annealed} annealed bases` : "",
+          p.primer.mismatches ? `${p.primer.mismatches} mismatch(es)` : "",
+          p.primer.siteCount > 1 ? `binding site ${p.primer.siteIndex}/${p.primer.siteCount}` : "",
+          `${span} ${forward ? "forward" : "reverse"}`,
+        ].filter(Boolean).join("\n");
+        return `<div class="sv-primer${forward ? "" : " rev"}"
+          style="left:${left}%;width:${width}%;top:${(p.lane || 0) * 16}px"
+          data-primer="${esc(p.primer.name)}"
+          data-seq="${esc(p.primer.sequence || "")}"
+          data-start="${p.primer.start}" data-end="${p.primer.end}"
+          title="${esc(detail)}">${esc(p.primer.name)}</div>`;
       }).join("");
 
       /* Reads are drawn as dots where they agree and letters where they do
@@ -382,17 +738,19 @@ export class SequenceView {
         }).join("");
       }
 
-      chunks.push(`<div class="sv-row" style="top:${top}px;height:${
-        this._rowHeight}px">
-        <div class="sv-num">${(from + 1).toLocaleString()}</div>
+      /* The numbers sit beside the bases, wherever the primers push them. */
+      const numPad = `style="padding-top:${15 + primerHeight}px"`;
+      chunks.push(`<div class="sv-row" style="top:${top}px;height:${height}px">
+        <div class="sv-num" ${numPad}>${(from + 1).toLocaleString()}</div>
         <div class="sv-body">
           <div class="sv-ticks">${ticks}</div>
+          <div class="sv-primers" style="height:${primerHeight}px">${arrows}</div>
           <div class="sv-strand">${top_}</div>
           <div class="sv-strand sv-rev">${bottom}</div>
           <div class="sv-feats" style="height:${featHeight}px">${bars}</div>
           ${readRows}
         </div>
-        <div class="sv-num sv-end">${to.toLocaleString()}</div>
+        <div class="sv-num sv-end" ${numPad}>${to.toLocaleString()}</div>
       </div>`);
     }
     this.rows.innerHTML = chunks.join("");

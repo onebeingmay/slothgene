@@ -7,107 +7,256 @@
 <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
-<header>
+<header class="topbar">
+  <button id="toggle-sidebar" class="icon-btn" aria-label="Show or hide the file list"
+          title="Show or hide the file list">&#9776;</button>
   <h1>sloth<span>gene</span></h1>
-  <div class="meta" id="docname">—</div>
-  <div class="meta" id="docmeta"></div>
-  <div class="meta" style="margin-left:auto" id="root"></div>
+  <div class="doc">
+    <span id="docname">No design open</span>
+    <span class="meta" id="docmeta"></span>
+  </div>
+  <span class="spacer"></span>
+  <span id="dirty" class="dirty" hidden>Unsaved changes</span>
+  <button id="export" class="ghost sm" aria-haspopup="menu"
+          title="Download the sequence or the map">Export &#9662;</button>
+  <button id="save-doc" class="sm" hidden
+          title="Writes a .slothgene.gb beside the original; the original is never changed">
+    Save a copy</button>
 </header>
+<div id="progress" class="progress" hidden></div>
 
 <div class="layout">
-  <aside class="card">
+  <div class="resizer" data-pane="side" role="separator" aria-orientation="vertical"
+       tabindex="0" aria-label="Resize the file list (arrow keys)"></div>
+  <div class="resizer" data-pane="tools" role="separator" aria-orientation="vertical"
+       tabindex="0" aria-label="Resize the tools (arrow keys)"></div>
+  <aside class="card sidebar" aria-label="Workspace files">
     <h2>Workspace</h2>
+    <input type="search" id="file-filter" placeholder="Filter files  ( / )"
+           aria-label="Filter files" autocomplete="off">
     <div class="files" id="files"></div>
+    <div class="root muted" id="root"></div>
   </aside>
 
   <main class="card">
-    <div class="tabs">
-      <div class="tab active" data-view="circular">Circular</div>
-      <div class="tab" data-view="linear">Linear</div>
-      <div class="tab" data-view="sequence">Sequence</div>
-      <div style="flex:1"></div>
-      <div class="tab active" data-source="file" title="Features stored in the file">From file</div>
-      <div class="tab" data-source="predicted" title="Features matched against your library">Predicted</div>
+    <div class="toolbar">
+      <div class="seg" role="tablist" aria-label="View">
+        <button class="tab active" data-view="circular" role="tab">Circular</button>
+        <button class="tab" data-view="linear" role="tab">Linear</button>
+        <button class="tab" data-view="sequence" role="tab">Sequence</button>
+        <button class="tab" data-view="history" role="tab">History</button>
+      </div>
+      <span class="spacer"></span>
+      <div class="seg-group">
+        <span class="muted seg-label">Features</span>
+        <div class="seg" role="group" aria-label="Which features to show">
+          <button class="tab active" data-source="file"
+                  title="Features stored in the file">From file</button>
+          <button class="tab" data-source="predicted"
+                  title="Features matched against your library">Predicted</button>
+        </div>
+      </div>
     </div>
-    <div id="mapwrap"><div id="map"></div></div>
+    <div id="mapwrap">
+      <div id="map"></div>
+      <div id="map-legend" class="legend" hidden></div>
+      <div id="map-sel" class="muted">
+        Drag across the map to select a stretch, or click a feature.</div>
+    </div>
+    <div id="histview" style="display:none">
+      <div class="hist-head">
+        <h2>Where it came from</h2>
+        <span class="spacer"></span>
+        <button id="history-copy" class="ghost sm"
+                title="Copy the lineage and every step as plain text">Copy as text</button>
+      </div>
+      <div id="lineage"></div>
+      <h2>What was done to it</h2>
+      <div id="history"></div>
+    </div>
     <div id="seqview" style="display:none"></div>
   </main>
 
-  <aside style="display:flex;flex-direction:column;gap:14px">
-    <div class="card">
-      <h2>Restriction digest</h2>
-      <input type="text" id="enzymes" placeholder="EcoRI, KpnI" value="EcoRI, KpnI">
-      <div style="margin-top:8px;display:flex;gap:6px">
-        <button id="run-digest">Cut</button>
+  <aside class="tools" aria-label="Tools">
+    <details class="card panel" id="panel-features" open>
+      <summary><h2>Features</h2><span class="count" id="feature-count"></span></summary>
+      <div class="panel-body">
+        <input type="search" id="feature-filter" placeholder="Filter by name or type"
+               aria-label="Filter features" autocomplete="off">
+        <div id="features"></div>
       </div>
-      <div id="digest-out" style="margin-top:10px">
-        <div class="empty">No digest run yet.</div>
+    </details>
+
+    <details class="card panel" id="panel-digest" open>
+      <summary><h2>Restriction digest</h2></summary>
+      <div class="panel-body">
+        <div class="field-row">
+          <input type="text" id="enzymes" placeholder="EcoRI, KpnI" value="EcoRI, KpnI"
+                 aria-label="Enzymes, separated by commas" autocomplete="off"
+                 spellcheck="false" list="enzyme-list">
+          <button id="run-digest">Cut</button>
+        </div>
+        <div class="hint warn" id="enzymes-warn" role="status"></div>
+        <details class="sub" id="cutters">
+          <summary>Pick from enzymes that cut once or twice</summary>
+          <div id="cutters-out"></div>
+        </details>
+        <div id="digest-out" class="out">
+          <div class="empty">Name the enzymes and press Cut.</div>
+        </div>
       </div>
-    </div>
-    <div class="card">
-      <h2>Assembly</h2>
-      <div class="seg">
-        <div class="opt on" data-method="ligation">Ligation</div>
-        <div class="opt" data-method="gibson">Gibson</div>
-        <div class="opt" data-method="golden_gate">Golden Gate</div>
-      </div>
-      <div id="asm-enzyme">
-        <input type="text" id="asm-enzymes" placeholder="AgeI, NheI" value="AgeI, NheI">
-        <label class="chk" style="margin-top:6px">
-          <input type="checkbox" id="asm-cip"> dephosphorylate the backbone (CIP)
-        </label>
-      </div>
-      <div id="asm-parts" style="display:none">
-        <div class="muted" style="font-size:11.5px;margin-bottom:4px">
-          assemble with (ctrl-click for several)</div>
-        <select id="asm-paths" multiple size="4"></select>
-      </div>
-      <div style="margin-top:8px"><button id="run-assemble">Assemble</button></div>
-      <div id="asm-out" style="margin-top:10px">
-        <div class="empty">Plan a join from this design.</div>
-      </div>
-    </div>
-    <div class="card">
-      <h2>Sequencing</h2>
-      <div class="muted" style="font-size:11.5px">
-        Compare results against the open design.</div>
-      <div id="seq-folders" style="margin-top:7px"></div>
-      <div id="align-out" style="margin-top:8px"></div>
-    </div>
-    <div class="card">
-      <h2>PCR &amp; primers</h2>
-      <input type="text" id="pcr-f" placeholder="forward primer 5'&rarr;3'">
-      <input type="text" id="pcr-r" placeholder="reverse primer 5'&rarr;3'"
-             style="margin-top:6px">
-      <div style="margin-top:8px;display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+    </details>
+
+    <details class="card panel" id="panel-pcr">
+      <summary><h2>PCR &amp; primers</h2></summary>
+      <div class="panel-body">
+        <label class="field">Forward primer
+          <input type="text" id="pcr-f" class="mono" placeholder="5'&rarr;3'"
+                 autocomplete="off" spellcheck="false"></label>
+        <label class="field">Reverse primer
+          <input type="text" id="pcr-r" class="mono" placeholder="5'&rarr;3'"
+                 autocomplete="off" spellcheck="false"></label>
         <button id="run-pcr">Amplify</button>
-        <span class="muted" style="font-size:11.5px">or design for</span>
-        <input type="text" id="design-range" value="316-1266"
-               style="width:92px;padding:4px 6px">
-        <button id="run-design" class="ghost">Design</button>
+        <div class="divider"><span>or design a pair</span></div>
+        <div class="field-row">
+          <label class="field inline">Region
+            <input type="text" id="design-range" value="316-1266"
+                   aria-label="Region to amplify, like 316-1266"></label>
+          <button id="run-design" class="ghost">Design</button>
+        </div>
+        <div class="hint">Selecting on the map or in the sequence fills the region in.</div>
+        <div id="pcr-out" class="out">
+          <div class="empty">Paste two primers, or design a pair for a region.</div>
+        </div>
       </div>
-      <div id="pcr-out" style="margin-top:10px">
-        <div class="empty">Paste two primers, or design a pair for a region.</div>
+    </details>
+
+    <details class="card panel" id="panel-assembly">
+      <summary><h2>Assembly</h2></summary>
+      <div class="panel-body">
+        <div class="seg full" id="asm-methods" role="group" aria-label="Assembly method">
+          <button class="opt on" data-method="ligation">Ligation</button>
+          <button class="opt" data-method="gibson">Gibson</button>
+          <button class="opt" data-method="golden_gate">Golden Gate</button>
+        </div>
+        <div class="hint" id="asm-hint"></div>
+        <div id="asm-enzyme">
+          <label class="field"><span id="asm-enzymes-label">Enzymes</span>
+            <input type="text" id="asm-enzymes" placeholder="AgeI, NheI" value="AgeI, NheI"
+                   autocomplete="off" spellcheck="false" list="enzyme-list"></label>
+          <div class="hint warn" id="asm-enzymes-warn" role="status"></div>
+          <label class="chk" id="asm-cip-row">
+            <input type="checkbox" id="asm-cip"> Dephosphorylate the backbone (CIP)
+          </label>
+        </div>
+        <div id="asm-parts" style="display:none">
+          <div class="field-label">Assemble with</div>
+          <div id="asm-paths" class="checklist"></div>
+        </div>
+        <div class="field-row">
+          <button id="run-assemble">Assemble</button>
+          <button id="open-clone" class="ghost">Plan a cloning&hellip;</button>
+        </div>
+        <div id="asm-out" class="out">
+          <div class="empty">Plan a join from this design.</div>
+        </div>
       </div>
-    </div>
-    <div class="card">
-      <h2>Annotation</h2>
-      <div class="muted" id="db-stats" style="font-size:12px">&mdash;</div>
-      <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">
-        <button id="run-annotate">Annotate</button>
-        <button id="run-harvest" class="ghost"
-          title="Add this file's features to your library">Teach library</button>
+    </details>
+
+    <details class="card panel" id="panel-sequencing">
+      <summary><h2>Sequencing</h2></summary>
+      <div class="panel-body">
+        <div class="hint">Pick a results folder to compare against the open design.</div>
+        <div id="seq-folders"></div>
+        <div id="align-out" class="out"></div>
       </div>
-      <div id="annotate-out" style="margin-top:10px">
-        <div class="empty">Match this sequence against your feature library.</div>
+    </details>
+
+    <details class="card panel" id="panel-annotation">
+      <summary><h2>Annotation</h2></summary>
+      <div class="panel-body">
+        <div class="hint" id="db-stats">&mdash;</div>
+        <div class="field-row">
+          <button id="run-annotate">Annotate</button>
+          <button id="run-harvest" class="ghost"
+            title="Add this file's features to your library">Teach library</button>
+        </div>
+        <div id="annotate-out" class="out">
+          <div class="empty">Match this sequence against your feature library.</div>
+        </div>
       </div>
-    </div>
-    <div class="card">
-      <h2>Features</h2>
-      <div id="features"></div>
-    </div>
+    </details>
   </aside>
 </div>
+
+<div id="clone-dialog" class="overlay" hidden>
+  <div class="sheet workbench" role="dialog" aria-modal="true" aria-labelledby="cl-title">
+    <div class="cw-head">
+      <div class="field-row">
+        <h2 id="cl-title">Plan a cloning</h2>
+        <span class="spacer"></span>
+        <div class="seg" id="cl-methods" role="group" aria-label="Cloning method">
+          <button class="opt on" data-method="ligation">Restriction</button>
+          <button class="opt" data-method="gibson">Gibson</button>
+          <button class="opt" data-method="golden_gate">Golden Gate</button>
+        </div>
+      </div>
+      <div class="cw-ribbon" id="cl-ribbon" aria-label="The parts, in order"></div>
+    </div>
+    <div class="cw-body">
+      <div class="cw-left">
+        <div class="hint" id="cl-hint"></div>
+        <label class="field" id="cl-enzyme-row" hidden>Type IIS enzyme
+          <input type="text" id="cl-enzyme" class="mono" value="BsaI" spellcheck="false"
+                 list="enzyme-list"></label>
+        <div id="cl-pieces"></div>
+        <div class="field-row">
+          <button id="cl-add" class="ghost sm">Add another insert</button>
+          <span class="spacer"></span>
+          <label class="chk"><input type="checkbox" id="cl-cip" checked>
+            Dephosphorylate the backbone (CIP)</label>
+        </div>
+        <div id="cl-plan" class="pd-stats muted">&mdash;</div>
+      </div>
+      <div class="cw-right" id="cl-preview">
+        <div class="empty">Choose a backbone and an insert, then plan it to see
+          the construct, its junctions and the oligos to order.</div>
+      </div>
+    </div>
+    <div class="cw-foot">
+      <label class="field sm">Name
+        <input type="text" id="cl-name" placeholder="named after the parts"></label>
+      <span class="spacer"></span>
+      <button id="cl-cancel" class="ghost">Close</button>
+      <button id="cl-run">Plan it</button>
+      <button id="cl-save" hidden>Save &amp; open</button>
+    </div>
+  </div>
+</div>
+
+<div id="primer-dialog" class="overlay" hidden>
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="pd-title">
+    <h2 id="pd-title">New primer</h2>
+    <label class="field">Name
+      <input type="text" id="pd-name" placeholder="named after the design"></label>
+    <div class="pd-seq">
+      <span class="muted">5&prime;</span>
+      <textarea id="pd-seq" rows="3" spellcheck="false"
+                aria-label="Primer sequence" placeholder="paste or edit the oligo"></textarea>
+      <span class="muted">3&prime;</span>
+    </div>
+    <div id="pd-stats" class="pd-stats muted">&mdash;</div>
+    <div class="pd-actions">
+      <button id="pd-rc" class="ghost">Reverse complement</button>
+      <span class="spacer"></span>
+      <button id="pd-cancel" class="ghost">Cancel</button>
+      <button id="pd-add">Add primer</button>
+    </div>
+  </div>
+</div>
+
+<datalist id="enzyme-list"></datalist>
+<div id="toasts" class="toasts" role="status" aria-live="polite"></div>
 
 <script type="module" src="/static/app.js"></script>
 </body>
