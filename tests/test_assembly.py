@@ -11,9 +11,9 @@ from slothgene.seq.dseq import Dseq
 
 
 @pytest.fixture
-def cut_plasmid(tlcv2):
-    """TLCV2 opened with AgeI and NheI: a vector and its 1,061 bp insert."""
-    fragments = sorted(digest(tlcv2, ["AgeI", "NheI"]).fragments, key=len)
+def cut_plasmid(plasmid):
+    """REFERENCE opened with AgeI and NheI: a vector and its 1,061 bp insert."""
+    fragments = sorted(digest(plasmid, ["AgeI", "NheI"]).fragments, key=len)
     insert, vector = fragments
     return (
         Part("insert", insert.seq, features=insert.features, origin="NheI"),
@@ -69,20 +69,20 @@ def test_flipping_an_end_reverse_complements_it():
 
 # -- ligation --------------------------------------------------------------
 
-def test_directional_cloning_gives_one_circle(cut_plasmid, tlcv2):
+def test_directional_cloning_gives_one_circle(cut_plasmid, plasmid):
     insert, vector = cut_plasmid
     result = ligate([vector, insert])
     assert len(result.circular) == 1
     product = result.circular[0]
-    assert len(product) == len(tlcv2)
+    assert len(product) == len(plasmid)
     assert product.transforms
 
 
-def test_directional_cloning_reconstructs_the_original(cut_plasmid, tlcv2):
+def test_directional_cloning_reconstructs_the_original(cut_plasmid, plasmid):
     """Cutting then religating must return the plasmid you started with."""
     insert, vector = cut_plasmid
     product = ligate([vector, insert]).circular[0]
-    doubled = tlcv2.sequence + tlcv2.sequence
+    doubled = plasmid.sequence + plasmid.sequence
     assert product.seq.watson in doubled
 
 
@@ -99,8 +99,8 @@ def test_a_two_enzyme_vector_cannot_self_ligate(cut_plasmid):
     assert not ligate([vector]).circular
 
 
-def test_single_enzyme_vector_does_self_ligate(tlcv2):
-    fragments = digest(tlcv2, ["XbaI"]).fragments
+def test_single_enzyme_vector_does_self_ligate(plasmid):
+    fragments = digest(plasmid, ["XbaI"]).fragments
     part = Part("linear", fragments[0].seq, origin="XbaI")
     assert ligate([part]).circular
 
@@ -113,8 +113,8 @@ def test_dephosphorylated_vector_is_rescued_by_the_insert(cut_plasmid):
     assert product.transforms, "a nicked circle still transforms"
 
 
-def test_dephosphorylated_vector_cannot_self_ligate(tlcv2):
-    fragments = digest(tlcv2, ["XbaI"]).fragments
+def test_dephosphorylated_vector_cannot_self_ligate(plasmid):
+    fragments = digest(plasmid, ["XbaI"]).fragments
     treated = Part("v", fragments[0].seq, phosphate_5=False, origin="XbaI")
     products = ligate([treated]).circular
     assert all(not p.transforms for p in products)
@@ -128,9 +128,9 @@ def test_raw_pcr_product_will_not_blunt_ligate():
         assert not product.transforms
 
 
-def test_same_enzyme_cloning_allows_both_orientations(tlcv2):
+def test_same_enzyme_cloning_allows_both_orientations(plasmid):
     """One enzyme both ends means the insert can go in either way round."""
-    fragments = sorted(digest(tlcv2, ["SacI"]).fragments, key=len)
+    fragments = sorted(digest(plasmid, ["SacI"]).fragments, key=len)
     parts = [Part(f"f{i}", f.seq, origin="SacI") for i, f in enumerate(fragments[:2])]
     orientations = {
         tuple(s for _, s in p.parts) for p in ligate(parts).circular
@@ -155,39 +155,39 @@ def test_find_overlap_measures_terminal_homology():
     assert find_overlap("AAAACCCC", "GGGGTTTT", min_homology=4) == 0
 
 
-def test_three_piece_gibson_reconstructs_the_plasmid(tlcv2):
-    pieces = _split(tlcv2.sequence, [1500, 5000, 8500], 30)
+def test_three_piece_gibson_reconstructs_the_plasmid(plasmid):
+    pieces = _split(plasmid.sequence, [1500, 5000, 8500], 30)
     result = gibson(pieces, min_homology=25)
     assert len(result.circular) == 1
-    assert len(result.circular[0]) == len(tlcv2)
+    assert len(result.circular[0]) == len(plasmid)
     assert not result.risks
 
 
-def test_gibson_reports_every_junction(tlcv2):
-    pieces = _split(tlcv2.sequence, [1500, 5000, 8500], 30)
+def test_gibson_reports_every_junction(plasmid):
+    pieces = _split(plasmid.sequence, [1500, 5000, 8500], 30)
     result = gibson(pieces, min_homology=25)
     assert len(result.overlaps) == 3
     assert all(o.length == 30 for o in result.overlaps)
     assert all(o.tm > 40 for o in result.overlaps)
 
 
-def test_gibson_flags_arms_inside_a_repeat(tlcv2):
+def test_gibson_flags_arms_inside_a_repeat(plasmid):
     """Arms placed in the seven tandem tet operators are ambiguous."""
-    pieces = _split(tlcv2.sequence, [0, 3500, 7000], 30)
+    pieces = _split(plasmid.sequence, [0, 3500, 7000], 30)
     result = gibson(pieces, min_homology=25)
     assert result.risks
     assert any(r.kind == "repeat" for r in result.risks)
     assert not result.unambiguous
 
 
-def test_gibson_does_not_flag_the_intended_junction(tlcv2):
+def test_gibson_does_not_flag_the_intended_junction(plasmid):
     """Every arm necessarily appears at its partner's end; that is not a risk."""
-    pieces = _split(tlcv2.sequence, [1500, 5000, 8500], 30)
+    pieces = _split(plasmid.sequence, [1500, 5000, 8500], 30)
     assert gibson(pieces, min_homology=25).risks == []
 
 
-def test_gibson_fails_loudly_when_arms_are_too_short(tlcv2):
-    pieces = _split(tlcv2.sequence, [1500, 5000, 8500], 30)
+def test_gibson_fails_loudly_when_arms_are_too_short(plasmid):
+    pieces = _split(plasmid.sequence, [1500, 5000, 8500], 30)
     result = gibson(pieces, min_homology=40)
     assert not result.circular
     assert any("terminal homology" in w for w in result.warnings)
@@ -215,22 +215,22 @@ def test_overhang_set_rejects_complementary_pairs():
     assert not report.ok and report.complementary
 
 
-def test_golden_gate_rejects_a_non_type_iis_enzyme(tlcv2):
+def test_golden_gate_rejects_a_non_type_iis_enzyme(plasmid):
     with pytest.raises(ValueError):
-        golden_gate([tlcv2], "EcoRI")
+        golden_gate([plasmid], "EcoRI")
 
 
-def test_golden_gate_flags_internal_sites(tlcv2):
-    """TLCV2 carries five BsaI sites, so BsaI assembly cannot work."""
-    result = golden_gate([tlcv2], "BsaI")
+def test_golden_gate_flags_internal_sites(plasmid):
+    """REFERENCE carries five BsaI sites, so BsaI assembly cannot work."""
+    result = golden_gate([plasmid], "BsaI")
     assert result.internal_sites
-    assert result.internal_sites[tlcv2.name] == [565, 2077, 3741, 7082, 8771]
+    assert result.internal_sites[plasmid.name] == [565, 2077, 3741, 7082, 8771]
     assert not result.clean
 
 
-def test_golden_gate_discards_products_that_keep_a_site(tlcv2):
+def test_golden_gate_discards_products_that_keep_a_site(plasmid):
     """A product still carrying a site would be recut, so it cannot accumulate."""
-    result = golden_gate([tlcv2], "BsaI")
+    result = golden_gate([plasmid], "BsaI")
     assert any("recut" in w for w in result.warnings)
     for product in result.circular:
         from slothgene.enzymes.enzyme import find_sites, get

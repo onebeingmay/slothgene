@@ -181,6 +181,20 @@ python -m venv .venv && ./.venv/bin/pip install -e ".[dev]"
 ```
 
 The suite in `tests/test_public.py` runs against the two Addgene plasmids in
-`examples/` and needs nothing else. The rest was written against unpublished
-constructs and their sequencing, which are not distributed; those tests skip
-automatically when the files are absent.
+`examples/` and needs nothing else.
+
+The rest was written against unpublished constructs and their sequencing,
+which are not distributed. Those tests reach their data through
+`tests/local_data.py` — an untracked file holding the paths and the known
+outcome of each sequencing round. Without it they skip, so a fresh clone sees
+`35 passed, 175 skipped`. To run them against your own data, create that file:
+
+```python
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent.parent
+DATA = ROOT / "my_plasmids"
+REFERENCE = DATA / "annotated-plasmid.dna"      # primary fixture
+REFERENCE_FASTA = DATA / "annotated-plasmid.fa"  # same sequence as FASTA
+PROJECT = DATA / "a-cloning-project"             # designs + sequencing
+RUNS = [{"design": "...", "folder": "..._results", "expect": [...]}]
+```

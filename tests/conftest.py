@@ -1,3 +1,11 @@
+"""Shared fixtures.
+
+The project was developed against unpublished constructs and their sequencing,
+which are not distributed. Those paths live in ``tests/local_data.py``; when
+that file is absent every test outside ``test_public.py`` skips, and the
+public module keeps coverage on the two Addgene plasmids in ``examples/``.
+"""
+
 import pathlib
 
 import pytest
@@ -9,44 +17,63 @@ EXAMPLES_DIR = ROOT / "examples"
 ADDGENE_83481 = EXAMPLES_DIR / "addgene-83481-pCW-Cas9.dna"
 ADDGENE_188777 = EXAMPLES_DIR / "addgene-188777-dCas9-Zim3-BFP.dna"
 
-#: Private development data: unpublished constructs and their sequencing.
-#: Not distributed, so everything that depends on it skips when absent.
-EXAMPLES = ROOT / "example_input"
-CLONING = EXAMPLES / "tet_dCas9_zim3 cloning"
-TLCV2 = EXAMPLES / "TLCV2_TetOn_APOE4-3xFLAG.dna"
-ALL_DNA = (sorted(EXAMPLES.glob("*.dna")) + sorted(CLONING.glob("*.dna"))) \
-    if EXAMPLES.is_dir() else []
+try:                                    # local development data, untracked
+    from .local_data import DATA, PROJECT, REFERENCE, REFERENCE_FASTA, RUNS
+    HAVE_PRIVATE = REFERENCE.exists() and PROJECT.is_dir()
+except ImportError:                     # pragma: no cover - the public case
+    DATA = ROOT / "_absent"
+    PROJECT = DATA
+    REFERENCE = DATA / "reference.dna"
+    REFERENCE_FASTA = DATA / "reference.fa"
+    RUNS = []
+    HAVE_PRIVATE = False
 
-HAVE_PRIVATE = TLCV2.exists() and CLONING.is_dir()
-needs_private = pytest.mark.skipif(
-    not HAVE_PRIVATE,
-    reason="needs the unpublished development data, which is not distributed",
+ALL_DNA = (
+    sorted(DATA.glob("*.dna")) + sorted(PROJECT.glob("*.dna"))
+    if HAVE_PRIVATE else []
 )
 
 
-def pytest_collection_modifyitems(config, items):
-    """Skip the development-data tests when those files are not present.
+def design(index: int):
+    """The design a sequencing run was compared against."""
+    return PROJECT / f"{RUNS[index]['design']}.dna"
 
-    Everything outside ``test_public.py`` was written against unpublished
-    constructs and their sequencing, which are not distributed. Rather than
-    guess which individual tests can cope, the whole legacy suite steps aside
-    and ``test_public.py`` carries coverage for a fresh clone.
-    """
+
+def clones(index: int):
+    """Assembly FASTAs for one sequencing run, in file order."""
+    folder = PROJECT / RUNS[index]["folder"]
+    return sorted(folder.glob("*fasta-files/*.fasta"))
+
+
+def traces(index: int, clone: int = 1):
+    """Trace files for one clone of a sequencing run."""
+    folder = PROJECT / RUNS[index]["folder"]
+    return sorted(folder.glob(f"*ab1-files/*_{clone}_*.ab1"))
+
+
+def genbanks(index: int):
+    folder = PROJECT / RUNS[index]["folder"]
+    return sorted(folder.glob("*genbank-files/*.gbk"))
+
+
+def pytest_collection_modifyitems(config, items):
+    """Skip the development-data tests when those files are not present."""
     if HAVE_PRIVATE:
         return
     skip = pytest.mark.skip(
-        reason="needs the unpublished development data; see tests/test_public.py")
+        reason="needs local development data; see tests/test_public.py")
     for item in items:
         if "test_public" not in item.nodeid:
             item.add_marker(skip)
 
 
 @pytest.fixture(scope="session")
-def tlcv2():
+def plasmid():
+    """The primary development fixture: an annotated circular plasmid."""
     from slothgene.io import registry
-    if not TLCV2.exists():
+    if not HAVE_PRIVATE:
         pytest.skip("development data not present")
-    return registry.read(TLCV2)
+    return registry.read(REFERENCE)
 
 
 @pytest.fixture(scope="session")

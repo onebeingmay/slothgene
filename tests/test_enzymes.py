@@ -18,23 +18,23 @@ GROUND_TRUTH = {
 
 
 @pytest.mark.parametrize("name,expected", sorted(GROUND_TRUTH.items()))
-def test_site_positions(tlcv2, name, expected):
-    found = sorted(s.site_start + 1 for s in find_sites(get(name), tlcv2.sequence))
+def test_site_positions(plasmid, name, expected):
+    found = sorted(s.site_start + 1 for s in find_sites(get(name), plasmid.sequence))
     assert found == expected
 
 
 @pytest.mark.parametrize("name", ["AscI", "BamHI", "EcoRV", "SwaI"])
-def test_non_cutters(tlcv2, name):
-    assert find_sites(get(name), tlcv2.sequence) == []
+def test_non_cutters(plasmid, name):
+    assert find_sites(get(name), plasmid.sequence) == []
 
 
-def test_geometry_matches_biopython_for_every_enzyme(tlcv2):
+def test_geometry_matches_biopython_for_every_enzyme(plasmid):
     """Independent oracle: our site search vs Bio.Restriction across the table."""
     from Bio import Restriction
     from Bio.Seq import Seq
 
-    seq = Seq(tlcv2.sequence)
-    n = len(tlcv2)
+    seq = Seq(plasmid.sequence)
+    n = len(plasmid)
     disagreements = []
     for name, enz in sorted(load_enzymes().items()):
         bio = getattr(Restriction, name, None)
@@ -44,26 +44,26 @@ def test_geometry_matches_biopython_for_every_enzyme(tlcv2):
             expected = sorted(set(bio.search(seq, linear=False)))
         except Exception:
             continue
-        ours = sorted({s.watson_cut % n + 1 for s in find_sites(enz, tlcv2.sequence)})
+        ours = sorted({s.watson_cut % n + 1 for s in find_sites(enz, plasmid.sequence)})
         if expected != ours:
             disagreements.append(name)
     assert not disagreements, f"disagree with Bio.Restriction: {disagreements[:10]}"
 
 
-def test_type_iis_reverse_strand_geometry(tlcv2):
+def test_type_iis_reverse_strand_geometry(plasmid):
     """BsmBI cuts outside its site; on the reverse strand that means upstream."""
-    site = find_sites(get("BsmBI"), tlcv2.sequence)[0]
+    site = find_sites(get("BsmBI"), plasmid.sequence)[0]
     assert site.site_strand == -1
     assert (site.watson_cut, site.crick_cut) == (625, 629)
     assert site.overhang_type == "5'"
-    assert site.overhang(tlcv2.sequence) == "CGGA"
+    assert site.overhang(plasmid.sequence) == "CGGA"
 
 
-def test_ecori_kpni_known_digest(tlcv2):
+def test_ecori_kpni_known_digest(plasmid):
     """Hand-verified: 22 + 10,601 = 10,623, with the large fragment wrapping."""
-    result = digest(tlcv2, ["EcoRI", "KpnI"])
+    result = digest(plasmid, ["EcoRI", "KpnI"])
     assert result.lengths == [10601, 22]
-    assert sum(result.lengths) == len(tlcv2)
+    assert sum(result.lengths) == len(plasmid)
 
     small = next(f for f in result.fragments if len(f) == 22)
     large = next(f for f in result.fragments if len(f) == 10601)
@@ -73,72 +73,72 @@ def test_ecori_kpni_known_digest(tlcv2):
     assert len(large.features) == 42
 
 
-def test_digest_fragments_religate_to_the_original(tlcv2):
+def test_digest_fragments_religate_to_the_original(plasmid):
     """A digest that cannot be undone is a digest that is wrong."""
-    result = digest(tlcv2, ["EcoRI", "KpnI"])
+    result = digest(plasmid, ["EcoRI", "KpnI"])
     a, b = result.fragments
     joined = (a.seq + b.seq) if a.seq.can_join(b.seq)[0] else (b.seq + a.seq)
-    assert len(joined.looped()) == len(tlcv2)
+    assert len(joined.looped()) == len(plasmid)
 
 
-def test_origin_rotation_does_not_change_the_digest(tlcv2):
+def test_origin_rotation_does_not_change_the_digest(plasmid):
     """The strongest single guard against origin bugs."""
-    baseline = sorted(digest(tlcv2, ["EcoRI", "KpnI", "BsaI"]).lengths)
+    baseline = sorted(digest(plasmid, ["EcoRI", "KpnI", "BsaI"]).lengths)
     for offset in (1, 500, 5000, 10537, 10622):
-        rotated = tlcv2.rotated(offset)
+        rotated = plasmid.rotated(offset)
         assert sorted(digest(rotated, ["EcoRI", "KpnI", "BsaI"]).lengths) == baseline
 
 
-def test_bcli_is_dam_blocked(tlcv2):
+def test_bcli_is_dam_blocked(plasmid):
     """BclI's site always contains GATC, so dam+ DNA never cuts."""
-    assert tlcv2.annotations["dam"] is True
-    result = digest(tlcv2, ["BclI"])
+    assert plasmid.annotations["dam"] is True
+    result = digest(plasmid, ["BclI"])
     assert len(result.sites) == 0
     assert len(result.blocked) == 2
     assert len(result.fragments) == 1 and result.fragments[0].is_circular
     assert "dam- strain" in result.blocked[0][1].explanation
 
 
-def test_bcli_cuts_from_a_dam_minus_prep(tlcv2):
-    dam_minus = tlcv2.copy()
+def test_bcli_cuts_from_a_dam_minus_prep(plasmid):
+    dam_minus = plasmid.copy()
     dam_minus.annotations["dam"] = False
     result = digest(dam_minus, ["BclI"])
     assert len(result.fragments) == 2
 
 
-def test_xbai_not_blocked_in_this_context(tlcv2):
+def test_xbai_not_blocked_in_this_context(plasmid):
     """XbaI is dam-sensitive, but neither site here overlaps a GATC."""
-    result = digest(tlcv2, ["XbaI"])
+    result = digest(plasmid, ["XbaI"])
     assert not result.blocked and result.lengths == [8659, 1964]
 
 
-def test_agei_nhei_excises_the_insert(tlcv2):
-    result = digest(tlcv2, ["AgeI", "NheI"])
+def test_agei_nhei_excises_the_insert(plasmid):
+    result = digest(plasmid, ["AgeI", "NheI"])
     assert result.lengths == [9562, 1061]
     insert = next(f for f in result.fragments if len(f) == 1061)
     assert {f.name for f in insert.features} == {"Kozak", "APOE4", "3xFLAG"}
 
 
-def test_linear_digest_yields_one_more_fragment(tlcv2):
-    linear = tlcv2.copy()
+def test_linear_digest_yields_one_more_fragment(plasmid):
+    linear = plasmid.copy()
     linear.seq.circular = False
     assert len(digest(linear, ["XbaI"]).fragments) == 3
 
 
-def test_uncut_circular_stays_circular(tlcv2):
-    result = digest(tlcv2, ["BamHI"])
+def test_uncut_circular_stays_circular(plasmid):
+    result = digest(plasmid, ["BamHI"])
     assert len(result.fragments) == 1 and result.fragments[0].is_circular
 
 
-def test_unique_cutters_match_hand_computation(tlcv2):
-    found = {r.enzyme.name for r in queries.unique_cutters(tlcv2)}
+def test_unique_cutters_match_hand_computation(plasmid):
+    found = {r.enzyme.name for r in queries.unique_cutters(plasmid)}
     for name in ("AgeI", "EcoRI", "KpnI", "MluI", "NheI", "PacI",
                  "PmeI", "SbfI", "SpeI", "XhoI"):
         assert name in found, name
 
 
-def test_cuts_in_region_finds_insert_only_cutters(tlcv2):
-    hits = queries.cuts_in_region(tlcv2, 315, 1266, but_not_outside=True)
+def test_cuts_in_region_finds_insert_only_cutters(plasmid):
+    hits = queries.cuts_in_region(plasmid, 315, 1266, but_not_outside=True)
     assert all(r.n >= 1 for r in hits)
 
 

@@ -10,7 +10,7 @@ from slothgene.design.primer import (check_internal_sites, gibson_tails,
                                      typeiis_tails)
 from slothgene.io import registry
 from slothgene.seq.coords import reverse_complement as rc
-from .conftest import CLONING
+from .conftest import design
 
 
 @pytest.fixture(scope="module")
@@ -131,48 +131,48 @@ def test_missing_binding_site_is_reported(template):
     assert any("No binding site" in w for w in result.warnings)
 
 
-def test_repeat_primer_reports_every_site(tlcv2):
+def test_repeat_primer_reports_every_site(plasmid):
     """A primer in a tet operator matches all seven tandem repeats."""
-    tet = next(f for f in tlcv2.features if f.name == "tet operator")
-    probe = tlcv2.extract(tet)
-    sites = find_binding_sites(probe, tlcv2.sequence, min_anneal=12, min_tm=30)
+    tet = next(f for f in plasmid.features if f.name == "tet operator")
+    probe = plasmid.extract(tet)
+    sites = find_binding_sites(probe, plasmid.sequence, min_anneal=12, min_tm=30)
     assert len([s for s in sites if s.strand == 1]) == 7
 
 
-def test_features_carry_onto_the_product(tlcv2):
+def test_features_carry_onto_the_product(plasmid):
     """Amplifying the insert should carry its annotations across."""
-    result = pcr(tlcv2, tlcv2.sequence[300:325], rc(tlcv2.sequence[1340:1365]))
+    result = pcr(plasmid, plasmid.sequence[300:325], rc(plasmid.sequence[1340:1365]))
     product = result.products[0]
     assert "APOE4" in {f.name for f in product.features}
 
 
 # -- design ----------------------------------------------------------------
 
-def test_designed_primers_amplify_their_target(tlcv2):
+def test_designed_primers_amplify_their_target(plasmid):
     """The strongest check: design, then verify with our own simulator."""
-    pairs = pick_primers(tlcv2, 315, 1266, product_range=(1000, 1600), n=3)
+    pairs = pick_primers(plasmid, 315, 1266, product_range=(1000, 1600), n=3)
     assert pairs
     pair = pairs[0]
     assert pair.tm_difference < 3
-    result = pcr(tlcv2, pair.forward.as_primer(), pair.reverse.as_primer())
+    result = pcr(plasmid, pair.forward.as_primer(), pair.reverse.as_primer())
     assert len(result.products) == 1
     assert len(result.products[0]) == pair.product_size
 
 
-def test_design_rejects_primers_that_bind_twice(tlcv2):
+def test_design_rejects_primers_that_bind_twice(plasmid):
     """Primer3 only sees a window; the plasmid has seven tet operators."""
-    pairs = pick_primers(tlcv2, 315, 1266, product_range=(1000, 1600), n=5)
+    pairs = pick_primers(plasmid, 315, 1266, product_range=(1000, 1600), n=5)
     for pair in pairs:
         assert pair.forward.binding_sites == 1
         assert pair.reverse.binding_sites == 1
 
 
-def test_design_works_for_a_target_crossing_the_origin(tlcv2):
+def test_design_works_for_a_target_crossing_the_origin(plasmid):
     """Rotating the template is what makes this possible at all."""
-    pairs = pick_primers(tlcv2, 10592, 284, product_range=(400, 1500), n=2)
+    pairs = pick_primers(plasmid, 10592, 284, product_range=(400, 1500), n=2)
     assert pairs, "a target spanning the origin must still be designable"
     for pair in pairs:
-        assert 0 <= pair.forward.start < len(tlcv2)
+        assert 0 <= pair.forward.start < len(plasmid)
 
 
 # -- tails -----------------------------------------------------------------
@@ -197,16 +197,16 @@ def test_gibson_tails_create_real_overlap():
     assert downstream.startswith(rc(rev))
 
 
-def test_internal_type_iis_sites_are_flagged(tlcv2):
-    """TLCV2 has five internal BsaI sites, so BsaI Golden Gate would fail."""
-    assert check_internal_sites(tlcv2.sequence, "BsaI") == [565, 2077, 3741, 7082, 8771]
+def test_internal_type_iis_sites_are_flagged(plasmid):
+    """REFERENCE has five internal BsaI sites, so BsaI Golden Gate would fail."""
+    assert check_internal_sites(plasmid.sequence, "BsaI") == [565, 2077, 3741, 7082, 8771]
 
 
 # -- against the user's own primers ---------------------------------------
 
 def test_stored_primers_bind_their_own_plasmid():
     """Every primer SnapGene stores with a construct should find it."""
-    record = registry.read(CLONING / "pCW_dCas9_BFP.dna")
+    record = registry.read(design(1))
     unbound = [
         p.name for p in record.primers
         if not find_binding_sites(p, record.sequence, circular=True)
