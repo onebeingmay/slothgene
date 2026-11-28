@@ -28,7 +28,7 @@ from typing import Callable, Dict, List, Optional
 from .db import Entry, FeatureDB
 
 FPBASE_URL = "https://www.fpbase.org/api/proteins/?format=json"
-USER_AGENT = "slothgene/0.1 (+https://github.com/)"
+USER_AGENT = "slothgene/0.1 (+https://github.com/onebeingmay/slothgene)"
 TIMEOUT = 90
 
 #: FPbase entries shorter than this are fragments rather than usable proteins.

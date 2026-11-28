@@ -15,7 +15,8 @@ from typing import List, Optional, Sequence
 
 from ..seq import coords
 from ..seq.dseq import Dseq
-from ..seq.feature import Feature
+from ..seq.feature import (Feature, Segment, reframe,
+                           unwrapped_segments)
 from ..seq.record import Record
 from . import methylation
 from .enzyme import CutSite, Enzyme, find_sites, resolve_all
@@ -42,7 +43,11 @@ class Fragment:
 
     @property
     def wraps_origin(self) -> bool:
-        return self.start > self.end
+        # A single cut leaves one piece that runs the whole way round, so it
+        # crosses the origin unless the cut was sitting on it.
+        if len(self) == self.end - self.start:
+            return False
+        return self.start >= self.end
 
     def describe_ends(self) -> str:
         lk, ls = self.seq.left_end()
@@ -89,14 +94,58 @@ def _lift_features(
     clipped and marked.
     """
     n = len(record)
-    length = coords.span_length(start, end, n) if record.circular else end - start
+    # ``start == end`` on a circle means the whole molecule (one cut), not an
+    # empty span, which is what span_length() reports for it.
+    length = (coords.span_length(start, end, n) or n) if record.circular else end - start
     out: List[Feature] = []
     frames = (-n, 0, n) if record.circular else (0,)
 
     for f in record.features:
-        f_start, f_end = f.span
-        if f.wraps:
-            f_end += n
+        # A joined feature that crosses the origin has pieces from two turns
+        # of the circle; laid out on a line they clip like anything else.
+        unwrapped = unwrapped_segments(f, n) if f.is_multi_segment else None
+        if unwrapped:
+            f_start, f_end = unwrapped[0][0], unwrapped[-1][1]
+        else:
+            f_start, f_end = f.span
+            if f.wraps:
+                f_end += n
+        if unwrapped:
+            # One emission per frame.  A cut inside an intron leaves the two
+            # exons on opposite ends of the linear piece: gathered into one
+            # feature they would read as a spliced CDS running 3' to 5'.
+            for shift in frames:
+                s, e = f_start + shift, f_end + shift
+                lo, hi = max(s, start), min(e, start + length)
+                if hi <= lo:
+                    continue
+                kept = []
+                for us, ue, seg in unwrapped:
+                    a, b = max(us + shift, lo), min(ue + shift, hi)
+                    if b > a:
+                        kept.append(Segment(a - start, b - start,
+                                            color=seg.color,
+                                            translated=seg.translated,
+                                            name=seg.name))
+                if not kept:
+                    continue
+                lost_5 = (
+                    sum(max(0, min(ue + shift, lo) - (us + shift))
+                        for us, ue, _ in unwrapped) if f.strand >= 0
+                    else sum(max(0, (ue + shift) - max(us + shift, hi))
+                             for us, ue, _ in unwrapped))
+                moved = Feature(
+                    name=f.name, type=f.type, segments=kept,
+                    strand=f.strand, qualifiers=dict(f.qualifiers),
+                    # One surviving piece is no longer drawn in parts.
+                    joined=f.joined and len(kept) > 1,
+                    detection=f.detection, source=f.source,
+                    identity=f.identity,
+                )
+                if sum(len(x) for x in kept) < len(f):
+                    reframe(moved, lost_5)
+                out.append(moved)
+            continue
         for shift in frames:
             s, e = f_start + shift, f_end + shift
             lo, hi = max(s, start), min(e, start + length)
@@ -108,11 +157,11 @@ def _lift_features(
                 qualifiers=dict(f.qualifiers), source=f.source,
             )
             if (hi - lo) < (e - s):
-                clipped.qualifiers["slothgene_truncated"] = "true"
+                reframe(clipped, max(0, lo - s) if f.strand >= 0
+                        else max(0, e - hi))
             for seg in clipped.segments:
                 seg.color = f.color
             out.append(clipped)
-            break
     return out
 
 
@@ -128,7 +177,9 @@ def digest(
     When ``respect_methylation`` is set, sites blocked by the Dam/Dcm state
     recorded on the molecule are reported separately and do not cut.
     """
-    resolved = resolve_all(enzymes)
+    # "EcoRI, EcoRI" and "BsmBI, Esp3I" name one enzyme twice; cutting the
+    # same bond twice invents a second copy of the whole molecule.
+    resolved = list({e.name: e for e in resolve_all(enzymes)}.values())
     sequence = record.sequence
     n = len(sequence)
     circular = record.circular
@@ -150,6 +201,54 @@ def digest(
             sites.append(site)
 
     sites.sort(key=lambda c: (c.watson_cut, c.enzyme.name))
+    # Two enzymes reading the same site cut it in different places, but only
+    # the first one to arrive finds a site to cut: afterwards there is no
+    # intact site left.  Keeping both pairs a few bases of one strand with
+    # most of the other.
+    def recognition(cut: CutSite):
+        return (cut.site_start,
+                coords.normalize(cut.site_start + cut.enzyme.site_length, n))
+
+    def staggered(cut: CutSite):
+        """The bases held between the two nicks, walking the circle.
+
+        A Type IIS enzyme reaches outside its own site, so two sites that do
+        not touch can still be breaking the same bases -- and whichever goes
+        first takes the other's substrate with it.
+        """
+        start = cut.watson_cut if cut.delta > 0 else cut.crick_cut
+        start = coords.normalize(start, n)
+        return start, abs(cut.delta)
+
+    def same_bases(a: CutSite, b: CutSite) -> bool:
+        """Whether two cuts are breaking the same bases."""
+        wide_a, wide_b = abs(a.delta), abs(b.delta)
+        if not wide_a and not wide_b:
+            # Blunt cuts have no width at all; only the very same bond is a
+            # clash, and saying otherwise would make a cut at position 0
+            # swallow the whole molecule.
+            return a.watson_cut % n == b.watson_cut % n
+        if not wide_a or not wide_b:
+            blunt, cut = (a, b) if not wide_a else (b, a)
+            start, width = staggered(cut)
+            return 0 < (blunt.watson_cut % n - start) % n < width
+        start_a, width_a = staggered(a)
+        start_b, width_b = staggered(b)
+        return coords.overlaps(
+            (start_a, coords.normalize(start_a + width_a, n) or n),
+            (start_b, coords.normalize(start_b + width_b, n) or n), n)
+
+    kept: List[CutSite] = []
+    for site in sites:
+        clash = any(
+            coords.overlaps(recognition(site), recognition(other), n)
+            or same_bases(site, other)
+            for other in kept
+        )
+        if not clash:
+            kept.append(site)
+    sites = kept
+
     fragments: List[Fragment] = []
 
     if not sites:
@@ -196,7 +295,10 @@ def digest(
             Fragment(
                 seq=Dseq(watson, crick, ovhg),
                 start=w_start % n if circular else w_start,
-                end=w_end % n if circular else w_end,
+                # A piece finishing on the last base ends at n, not at 0:
+                # brought inside the molecule it reads as crossing the
+                # origin, which is the one thing it does not do.
+                end=(w_end % n or n) if circular else w_end,
                 features=features,
                 left_cut=left,
                 right_cut=right,

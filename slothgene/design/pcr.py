@@ -28,7 +28,8 @@ from typing import List, Optional, Sequence, Tuple
 
 from ..seq import coords
 from ..seq.dseq import Dseq
-from ..seq.feature import Feature
+from ..seq.feature import (Feature, Segment, reframe,
+                           unwrapped_segments)
 from ..seq.record import Primer, Record
 from . import tm as thermo
 
@@ -206,8 +207,26 @@ def _extend(
         paired.pop()
 
     mismatches = [i for i, ok in enumerate(paired) if not ok]
-    if len(mismatches) > max_mismatches:
-        return None
+    # Too many mismatches does not mean there is no site: it means the walk
+    # ran past where annealing stopped and into the 5' tail, which is under
+    # no obligation to match anything.  Give back the longest 3' stretch that
+    # still reads as annealing and call the rest tail.  Rejecting outright
+    # loses a tailed primer whose tail happens to match a few bases.
+    while len(mismatches) > max_mismatches:
+        paired = paired[: mismatches[-1]]
+        while paired and not paired[-1]:
+            paired.pop()
+        mismatches = [i for i, ok in enumerate(paired) if not ok]
+    # A base in the tail that happens to pair looks like an internal
+    # mismatch holding a two-base island onto the 5' end.  When the
+    # outermost mismatch sits right against the boundary, the boundary is
+    # really further in, and the island is tail.
+    if (mismatches and len(paired) < length
+            and len(paired) - 1 - mismatches[-1] <= 2):
+        paired = paired[: mismatches[-1]]
+        while paired and not paired[-1]:
+            paired.pop()
+        mismatches = [i for i, ok in enumerate(paired) if not ok]
     annealed_len = len(paired)
 
     if annealed_len < min_anneal:
@@ -318,9 +337,19 @@ def pcr(
                 span = right - left
             if span > limit:
                 continue
-            core = coords.circular_slice(sequence, left % n, (left + span) % n, is_circular) \
-                if is_circular else sequence[left:right]
-            body = f.tail + core + coords.reverse_complement(r.tail)
+            # The polymerase copies the *primers*, not the template they sat
+            # on: a mismatched base, a restriction site added on a tail or a
+            # mutagenesis primer all end up in the product as written.  Only
+            # the stretch between the two annealing regions comes from the
+            # template.
+            inner_length = span - f.annealed - r.annealed
+            if inner_length < 0:
+                continue                # the two primers overlap each other
+            inner = coords.circular_slice(
+                sequence, f.anneal_end % n, (f.anneal_end + inner_length) % n,
+                is_circular) if is_circular else sequence[f.anneal_end:r.anneal_start]
+            body = (f.primer.sequence + inner
+                    + coords.reverse_complement(r.primer.sequence))
             spans_origin = is_circular and (left % n) + span > n
             amplicon = Amplicon(
                 sequence=body, forward=f, reverse=r,
@@ -348,9 +377,48 @@ def _carry_features(
     out: List[Feature] = []
     frames = (-n, 0, n) if record.circular else (0,)
     for f in record.features:
-        f_start, f_end = f.span
-        if f.wraps:
-            f_end += n
+        # A joined feature crossing the origin has pieces from two turns of
+        # the circle; laid out on a line they clip like anything else.
+        unwrapped = unwrapped_segments(f, n) if f.is_multi_segment else None
+        if unwrapped:
+            f_start, f_end = unwrapped[0][0], unwrapped[-1][1]
+        else:
+            f_start, f_end = f.span
+            if f.wraps:
+                f_end += n
+        if unwrapped:
+            # One emission per frame: an inverse PCR opening the molecule
+            # inside an intron severs the CDS, and the two exons end up at
+            # opposite ends of the product rather than spliced together.
+            for shift in frames:
+                s, e = f_start + shift, f_end + shift
+                lo, hi = max(s, start), min(e, start + span)
+                if hi <= lo:
+                    continue
+                kept = []
+                for us, ue, seg in unwrapped:
+                    a, b = max(us + shift, lo), min(ue + shift, hi)
+                    if b > a:
+                        kept.append(Segment(
+                            a - start + tail_offset, b - start + tail_offset,
+                            color=seg.color, translated=seg.translated,
+                            name=seg.name))
+                if not kept:
+                    continue
+                lost_5 = (
+                    sum(max(0, min(ue + shift, lo) - (us + shift))
+                        for us, ue, _ in unwrapped) if f.strand >= 0
+                    else sum(max(0, (ue + shift) - max(us + shift, hi))
+                             for us, ue, _ in unwrapped))
+                moved = Feature(
+                    name=f.name, type=f.type, segments=kept,
+                    strand=f.strand, qualifiers=dict(f.qualifiers),
+                    joined=f.joined and len(kept) > 1,
+                )
+                if sum(len(x) for x in kept) < len(f):
+                    reframe(moved, lost_5)
+                out.append(moved)
+            continue
         for shift in frames:
             s, e = f_start + shift, f_end + shift
             lo, hi = max(s, start), min(e, start + span)
@@ -362,9 +430,12 @@ def _carry_features(
                 qualifiers=dict(f.qualifiers),
             )
             if (hi - lo) < (e - s):
-                clipped.qualifiers["slothgene_truncated"] = "true"
+                reframe(clipped, max(0, lo - s) if f.strand >= 0
+                        else max(0, e - hi))
             for seg in clipped.segments:
                 seg.color = f.color
             out.append(clipped)
-            break
+            # No break: an inverse PCR opening the circle inside a feature
+            # leaves one half at each end of the product, and stopping at
+            # the first frame threw the 5' half away.
     return out

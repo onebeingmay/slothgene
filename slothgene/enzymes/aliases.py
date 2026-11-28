@@ -22,7 +22,6 @@ EXPLICIT = {
     "BSPQI": "SapI",
     "BSTZ17I": "Bst1107I",
     "DPNII": "MboI",
-    "SAU3AI": "MboI",
     "BSHTI": "AgeI",
     "PINAI": "AgeI",
     "BSRGI": "BsrGI",

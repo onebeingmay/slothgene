@@ -84,18 +84,30 @@ class MethylationCall:
         )
 
 
+#: Offsets within GATC / CCWGG that actually carry a methyl group, counting
+#: both strands: Dam marks the adenine of GATC (and the A opposite the T),
+#: Dcm the inner cytosine of CCWGG (and the C opposite the second G).
+DAM_METHYLATED = (1, 2)
+DCM_METHYLATED = (1, 3)
+
+
 def _motif_overlaps_site(
     sequence: str, site_start: int, site_len: int, motif_positions: List[int],
-    motif_len: int, circular: bool,
+    methylated: tuple, circular: bool,
 ) -> Optional[int]:
-    """Return the start of a motif occurrence overlapping the site, if any."""
+    """Return the start of a motif whose methylated base lies in the site.
+
+    A motif merely touching the site is not enough: an unmethylated outer base
+    shared between CCAGG and an adjacent GGTCC blocks nothing, and testing the
+    whole motif reports enzymes as dcm-blocked when they cut perfectly well.
+    """
     n = len(sequence)
     site_positions = {
         (site_start + i) % n if circular else site_start + i for i in range(site_len)
     }
     for pos in motif_positions:
-        covered = {(pos + i) % n if circular else pos + i for i in range(motif_len)}
-        if covered & site_positions:
+        marked = {(pos + i) % n if circular else pos + i for i in methylated}
+        if marked & site_positions:
             return pos
     return None
 
@@ -129,7 +141,7 @@ def call(
     if dam_state is Blocking.REQUIRES:
         hit = _motif_overlaps_site(
             sequence, site_start, site_length,
-            _find_all(sequence, DAM_SITE, circular), 4, circular,
+            _find_all(sequence, DAM_SITE, circular), DAM_METHYLATED, circular,
         )
         if dam and hit is not None:
             return MethylationCall(
@@ -144,7 +156,7 @@ def call(
     if dam and dam_state in (Blocking.BLOCKED, Blocking.IMPAIRED):
         hit = _motif_overlaps_site(
             sequence, site_start, site_length,
-            _find_all(sequence, DAM_SITE, circular), 4, circular,
+            _find_all(sequence, DAM_SITE, circular), DAM_METHYLATED, circular,
         )
         if hit is not None:
             return MethylationCall(
@@ -156,7 +168,7 @@ def call(
     if dcm and dcm_state in (Blocking.BLOCKED, Blocking.IMPAIRED):
         positions = _find_dcm(sequence, circular)
         hit = _motif_overlaps_site(
-            sequence, site_start, site_length, positions, 5, circular
+            sequence, site_start, site_length, positions, DCM_METHYLATED, circular
         )
         if hit is not None:
             motif = "".join(sequence[(hit + i) % len(sequence)] for i in range(5))

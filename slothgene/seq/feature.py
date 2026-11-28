@@ -59,6 +59,11 @@ class Feature:
     strand: int = FORWARD
     qualifiers: Dict[str, Any] = field(default_factory=dict)
     wraps: bool = False
+    #: Drawn as several pieces in its own right, as opposed to one span cut
+    #: in two by the origin.  The two cannot share a flag: a joined feature
+    #: that rotates across the origin is both at once, and reading it off
+    #: the segment count loses every exon on the way back.
+    joined: bool = False
     detection: Optional[str] = None   # e.g. "exactProteinMatch"
     source: Optional[str] = None      # provenance, for harvested features
     identity: Optional[float] = None  # set by the annotator for fuzzy hits
@@ -78,8 +83,21 @@ class Feature:
         color: Optional[str] = None,
         **kw: Any,
     ) -> "Feature":
-        """Build a feature from a possibly-wrapping ``[start, end)`` span."""
+        """Build a feature from a possibly-wrapping ``[start, end)`` span.
+
+        A caller that counted past the end -- a primer binding across the
+        origin reports ``end > length`` -- means the same span as one that
+        wrapped it, so the end is brought back before anything is decided
+        from it.  Left raw, the span looks non-wrapping and GenBank gets its
+        two halves in the wrong order.
+        """
+        whole = end - start >= length > 0       # covers the circle exactly
+        if end > length:
+            end = coords.normalize(end, length)
         pieces = coords.split_at_origin(start, end, length)
+        if not pieces and whole:
+            # Back on its own start: the whole circle, not nothing.
+            pieces = [(start, length), (0, start)] if start else [(0, length)]
         if not pieces:
             raise ValueError(f"empty span [{start}, {end}) on length {length}")
         return cls(
@@ -87,7 +105,7 @@ class Feature:
             type=type,
             segments=[Segment(s, e, color=color) for s, e in pieces],
             strand=strand,
-            wraps=coords.wraps(start, end),
+            wraps=len(pieces) > 1,
             **kw,
         )
 
@@ -118,16 +136,37 @@ class Feature:
                 return s.color
         return None
 
+    def __post_init__(self) -> None:
+        if len(self.segments) < 2:
+            return
+        # Pieces that step backwards have crossed the origin, whoever built
+        # them; saying so here keeps every consumer from having to work it
+        # out again.
+        if any(b.start < a.start
+               for a, b in zip(self.segments, self.segments[1:])):
+            self.wraps = True
+        if self.joined:
+            return
+        # Two pieces meeting at the origin are one span cut in half; any
+        # other arrangement is a feature genuinely drawn in pieces.
+        self.joined = not (len(self.segments) == 2 and self.wraps
+                           and self.segments[1].start == 0)
+
     @property
     def is_multi_segment(self) -> bool:
         """True if genuinely joined, as opposed to merely split by the origin."""
-        return len(self.segments) > 1 and not self.wraps
+        return self.joined or (len(self.segments) > 1 and not self.wraps)
 
     def covers(self, position: int) -> bool:
         return any(s.start <= position < s.end for s in self.segments)
 
     def overlaps(self, other: "Feature", length: int) -> bool:
-        return coords.overlaps(self.span, other.span, length)
+        # Segment against segment, as ``Record.features_overlapping`` does:
+        # the outer span of a spliced feature also covers its introns, which
+        # it does not, so two genes interleaved on a circle would read as
+        # overlapping when they share no base.
+        return any(coords.overlaps((a.start, a.end), (b.start, b.end), length)
+                   for a in self.segments for b in other.segments)
 
     # -- sequence --------------------------------------------------------
 
@@ -156,7 +195,48 @@ class Feature:
 
     def shifted(self, delta: int, length: int) -> "Feature":
         """Return a copy translated by ``delta`` around a circle of ``length``."""
-        s, e = coords.shift_interval(self.start, self.end, delta, length)
+        if self.is_multi_segment:
+            # Moving the outer span instead swallows the gaps between the
+            # pieces, turning a feature drawn as three exons into one box
+            # over everything between the first and the last.
+            moved: List[Segment] = []
+            for seg in self.segments:
+                a, b = coords.shift_interval(seg.start, seg.end, delta, length)
+                for x, y in coords.split_at_origin(a, b, length) or [(a, b)]:
+                    moved.append(Segment(x, y, color=seg.color,
+                                         translated=seg.translated,
+                                         name=seg.name))
+            # Two pieces that now touch and look alike were one piece
+            # before the origin cut them apart; put them back together.
+            merged: List[Segment] = []
+            for seg in moved:
+                last = merged[-1] if merged else None
+                if (last and last.end == seg.start
+                        and (last.color, last.translated, last.name)
+                        == (seg.color, seg.translated, seg.name)):
+                    last.end = seg.end
+                else:
+                    merged.append(seg)
+            moved = merged
+            # Deliberately not sorted otherwise: the pieces are already in
+            # the order they are read, and sorting by position moves
+            # whichever exon crossed the origin to the front, which reads as
+            # a different protein.
+            return Feature(
+                name=self.name, type=self.type, segments=moved,
+                strand=self.strand, qualifiers=dict(self.qualifiers),
+                wraps=any(b.start < a.start for a, b in zip(moved, moved[1:])),
+                joined=self.joined,
+                detection=self.detection, source=self.source,
+                identity=self.identity,
+            )
+        if len(self) >= length:
+            # A whole-circle feature reads as start == end, which
+            # ``shift_interval`` cannot tell from an empty one.
+            s = coords.normalize(self.start + delta, length)
+            e = s + length
+        else:
+            s, e = coords.shift_interval(self.start, self.end, delta, length)
         new = Feature.from_span(
             self.name, s, e, length,
             type=self.type, strand=self.strand,
@@ -178,6 +258,40 @@ class Feature:
         wrap = " wrap" if self.wraps else ""
         segs = "+".join(f"{s.start}-{s.end}" for s in self.segments)
         return f"<Feature {self.name!r} {self.type} {arrow}{segs}{wrap}>"
+
+
+def unwrapped_segments(feature: "Feature", length: int):
+    """The segments laid out on a line instead of a circle.
+
+    A joined feature that crosses the origin has pieces that step backwards,
+    and clipping those against a window compares coordinates from two
+    different turns of the circle.  Walking them in reading order and adding
+    a lap each time they wrap puts them all in one frame.
+    """
+    out = []
+    add = 0
+    previous = -1
+    for seg in feature.segments:
+        if previous >= 0 and seg.start < previous:
+            add += length
+        out.append((seg.start + add, seg.end + add, seg))
+        previous = seg.start
+    return out
+
+
+def reframe(feature: Feature, lost_5: int) -> None:
+    """Mark a feature that lost part of itself as the stub it now is.
+
+    The stored translation is of the whole gene, so left alone a 127 bp
+    piece of a CDS still reports all 317 residues.  And whatever was cut
+    off the 5' end moves the reading frame, which is what `codon_start` is
+    for.
+    """
+    feature.qualifiers.pop("translation", None)
+    feature.qualifiers["slothgene_truncated"] = "true"
+    if lost_5 > 0:
+        was = int(feature.qualifiers.get("codon_start", 1) or 1) - 1
+        feature.qualifiers["codon_start"] = (was - lost_5) % 3 + 1
 
 
 def sort_features(features: List[Feature]) -> List[Feature]:

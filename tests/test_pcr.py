@@ -212,3 +212,133 @@ def test_stored_primers_bind_their_own_plasmid():
         if not find_binding_sites(p, record.sequence, circular=True)
     ]
     assert not unbound, f"primers that failed to bind: {unbound}"
+
+
+def test_typeiis_spacer_comes_from_the_enzyme():
+    """BsaI cuts one base past its site, BbsI two: a fixed spacer misplaces one."""
+    from slothgene.enzymes.enzyme import get
+
+    for name in ("BsaI", "BsmBI", "BbsI", "SapI"):
+        enz = get(name)
+        tail = typeiis_tails(name, "AATG")
+        assert tail.endswith("AATG") and enz.site in tail
+        gap = len(tail) - len(tail[: tail.index(enz.site)]) - len(enz.site) - 4
+        assert gap == enz.f5 - enz.site_length
+
+
+def test_the_product_carries_the_primer_not_the_template():
+    """PCR copies the primer, whatever it happened to anneal to.
+
+    A mutagenesis primer that did not put its own base in the product is a
+    mutagenesis that silently did not happen; the same arithmetic decides
+    whether a restriction site added on a 5' tail survives.
+    """
+    import random
+
+    from slothgene.design.pcr import pcr
+    from slothgene.design.primer import restriction_tail
+    from slothgene.seq.coords import reverse_complement
+    from slothgene.seq.record import Record
+
+    random.seed(2)
+    sequence = "".join(random.choice("ACGT") for _ in range(2000))
+    record = Record.from_string(sequence, name="donor", circular=True)
+
+    # a point mutation 10 bases into the forward primer
+    forward = list(sequence[700:722])
+    forward[10] = "A" if forward[10] != "A" else "C"
+    forward = "".join(forward)
+    product = pcr(record, forward,
+                  reverse_complement(sequence[900:922])).products[0]
+    assert product.sequence[:22] == forward
+    assert product.sequence[10] != sequence[710]
+
+    # a tail whose own bases happen to match the template just upstream
+    head, back = restriction_tail("EcoRI"), restriction_tail("BamHI")
+    tailed = pcr(record, head + sequence[500:522],
+                 back + reverse_complement(sequence[1078:1100])).products[0]
+    assert tailed.sequence.startswith(head)
+    assert tailed.sequence.endswith(reverse_complement(back))
+    assert "GAATTC" in tailed.sequence and "GGATCC" in tailed.sequence
+
+
+def test_a_tail_that_happens_to_match_does_not_lose_the_binding_site():
+    """A 5' tail is under no obligation to match anything.
+
+    Counting its chance matches as mismatches threw the whole site away, so
+    a tailed primer looked as though it did not prime at all -- and which
+    tail you used decided whether your PCR worked.
+    """
+    import random
+
+    from slothgene.design.pcr import pcr
+    from slothgene.seq.coords import reverse_complement
+    from slothgene.seq.record import Record
+
+    random.seed(17)
+    sequence = "".join(random.choice("ACGT") for _ in range(2000))
+    record = Record.from_string(sequence, name="t", circular=True)
+    core_f, core_r = sequence[500:522], reverse_complement(sequence[1000:1022])
+
+    lengths = set()
+    for tail in ("TTAATTGAATTC", "TTAATTGGATCC", "", "ACGTACGTACGTACGT"):
+        result = pcr(record, tail + core_f, tail + core_r, max_product=2000)
+        assert result.products, f"no product with tail {tail!r}"
+        product = result.products[0]
+        assert product.sequence.startswith(tail)
+        lengths.add(len(product) - 2 * len(tail))
+    assert lengths == {522}, "the tails must not move the amplified region"
+
+
+def test_a_chance_match_in_a_tail_is_still_tail():
+    """A 5' tail does not anneal, whatever its bases happen to be.
+
+    One base in it that pairs by chance holds a two-base island onto the
+    end, which reads as an internal mismatch the primer does not have -- and
+    moves the boundary the amplicon is measured from.
+    """
+    import random
+
+    from slothgene.design.pcr import find_binding_sites
+
+    random.seed(5)
+    template = "".join(random.choice("ACGT") for _ in range(1000))
+    core = template[500:522]
+    upstream = template[496:500]
+    other = lambda b: next(x for x in "ACGT" if x != b)
+    # read 5'->3' the tail is: mismatch, mismatch, chance match, mismatch
+    tail = (other(upstream[0]) + other(upstream[1])
+            + upstream[2] + other(upstream[3]))
+
+    site = find_binding_sites(tail + core, template, circular=True)[0]
+    assert site.mismatches == []
+    assert site.annealed == len(core)
+    assert site.tail == tail
+
+
+def test_inverse_pcr_keeps_both_halves_of_what_it_opens():
+    """Opening a circle inside a feature leaves half of it at each end.
+
+    Linearising a vector by PCR is a normal move in the cloning planner, and
+    the feature the primers sit in is usually the one being replaced.  Only
+    the downstream half used to survive: the 5' half fell off the product
+    without a word.
+    """
+    from slothgene.seq.feature import Feature
+    from slothgene.seq.record import Record
+
+    random.seed(11)
+    template = "".join(random.choice("ACGT") for _ in range(1000))
+    record = Record.from_string(template, name="inv", circular=True)
+    record.features.append(Feature.from_span(
+        "whole CDS", 250, 350, 1000, type="CDS", strand=1,
+        qualifiers={"codon_start": "1"}))
+
+    product, = pcr(record, template[300:325], rc(template[275:300])).products
+    halves = sorted(((f.span, f.qualifiers) for f in product.features
+                     if f.name == "whole CDS"))
+    assert [span for span, _ in halves] == [(0, 50), (950, 1000)]
+    assert all(q["slothgene_truncated"] == "true" for _, q in halves)
+    # The 3' half starts 50 bases into the reading frame; 50 % 3 == 2, so its
+    # first whole codon is one base in.
+    assert [q["codon_start"] for _, q in halves] == [2, "1"]

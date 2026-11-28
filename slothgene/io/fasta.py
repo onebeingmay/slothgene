@@ -39,7 +39,9 @@ class Read:
 def read(path: str | Path, circular: bool = False) -> Record:
     """Read the first FASTA entry as a :class:`Record`."""
     path = Path(path)
-    sr = next(SeqIO.parse(str(path), "fasta"))
+    sr = next(SeqIO.parse(str(path), "fasta"), None)
+    if sr is None:
+        raise ValueError(f"{path} holds no FASTA record")
     rec = Record(
         seq=Dseq.from_string(str(sr.seq).upper(), circular=circular),
         name=sr.id or path.stem,

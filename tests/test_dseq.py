@@ -79,3 +79,15 @@ def test_circular_rotation_preserves_length():
 def test_full_pads_single_stranded_regions():
     d = Dseq("AATTCAAAAG", "AATTCTTTTG", 4)
     assert len(d.full()) == len(d) == 14
+
+
+def test_a_span_counted_past_the_end_still_wraps():
+    """A primer binding across the origin reports an end beyond the molecule;
+    read raw, the span looks as though it does not wrap at all."""
+    from slothgene.seq.feature import Feature
+
+    past = Feature.from_span("spanner", 9990, 10010, 10000, type="primer_bind")
+    wrapped = Feature.from_span("spanner", 9990, 10, 10000, type="primer_bind")
+    assert past.span == wrapped.span == (9990, 10)
+    assert past.wraps is wrapped.wraps is True
+    assert len(past) == len(wrapped) == 20

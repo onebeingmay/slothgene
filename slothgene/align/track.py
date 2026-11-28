@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence
 
 from ..seq import coords
-from .reads import ReadAlignment
+from .reads import ReadAlignment, oriented_trimmed
 from .variants import CIGAR_RE
 
 GAP = "-"
@@ -61,19 +61,7 @@ def build_track(
         return None
 
     n = len(reference)
-    sequence = alignment.read.sequence.upper()
-    quality = list(alignment.read.quality or [])
-    if alignment.strand < 0:
-        sequence = coords.reverse_complement(sequence)
-        quality = list(reversed(quality))
-
-    low, high = alignment.trimmed
-    if high > low and (low or high < len(alignment.read.sequence)):
-        if alignment.strand < 0:
-            total = len(alignment.read.sequence)
-            low, high = total - high, total - low
-        sequence = sequence[low:high]
-        quality = quality[low:high] if quality else []
+    sequence, quality = oriented_trimmed(alignment)
 
     columns: List[str] = []
     column_quality: List[int] = []
@@ -115,7 +103,7 @@ def build_track(
         insertions=insertions,
         mismatches=mismatches,
         identity=alignment.identity,
-        trimmed=bool(low or high < len(alignment.read.sequence)),
+        trimmed=len(sequence) < len(alignment.read.sequence),
         note=alignment.note,
     )
 

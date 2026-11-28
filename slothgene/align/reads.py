@@ -133,6 +133,29 @@ def align_read(
     )
 
 
+def oriented_trimmed(alignment: "ReadAlignment") -> Tuple[str, List[int]]:
+    """The read's bases and qualities in the frame the CIGAR refers to.
+
+    The read is oriented first and trimmed second, so on a reverse-strand
+    read the trim window has to be mirrored.  Getting this wrong shifts every
+    called base, which is why it lives here rather than at each call site.
+    """
+    sequence = alignment.read.sequence.upper()
+    quality = list(alignment.read.quality or [])
+    if alignment.strand < 0:
+        sequence = coords.reverse_complement(sequence)
+        quality = list(reversed(quality))
+
+    low, high = alignment.trimmed
+    if high > low and (low or high < len(alignment.read.sequence)):
+        if alignment.strand < 0:
+            total = len(alignment.read.sequence)
+            low, high = total - high, total - low
+        sequence = sequence[low:high]
+        quality = quality[low:high] if quality else []
+    return sequence, quality
+
+
 @dataclass
 class CoverageGap:
     start: int                  # 1-based inclusive
@@ -254,8 +277,9 @@ def variants_from_reads(
     Without the quality mask a noisy trace tail produces a stream of confident
     nonsense, which is worse than no result at all.
     """
-    from .variants import CIGAR_RE, DELETION, INSERTION, SNV, _flag_artifact
-    from .variants import annotate_consequences
+    from .variants import (CIGAR_RE, DELETION, INSERTION, SNV,
+                           _flag_artifact, _left_normalise,
+                           annotate_consequences)
 
     n = len(record)
     reference = record.sequence
@@ -264,12 +288,7 @@ def variants_from_reads(
     for alignment in alignments:
         if not alignment.placed or alignment.ambiguous_positions:
             continue
-        quality = alignment.read.quality or []
-        lo, _ = alignment.trimmed
-        sequence = alignment.read.sequence.upper()
-        if alignment.strand < 0:
-            sequence = coords.reverse_complement(sequence)
-            quality = list(reversed(quality))
+        sequence, quality = oriented_trimmed(alignment)
 
         ref_i = alignment.start
         query_i = 0
@@ -280,7 +299,7 @@ def variants_from_reads(
                 query_i += count
                 continue
             usable = _quality_ok(
-                quality, lo + query_i, count, min_quality, edge_margin, len(sequence)
+                quality, query_i, count, min_quality, edge_margin, len(sequence)
             )
             if op == "X" and usable:
                 for d in range(count):
@@ -298,10 +317,10 @@ def variants_from_reads(
                 query_i += count
             elif op == "D":
                 if usable:
-                    variant = Variant(
-                        DELETION, ref_i % n + 1,
-                        "".join(reference[(ref_i + d) % n] for d in range(count)), "",
-                    )
+                    deleted = "".join(
+                        reference[(ref_i + d) % n] for d in range(count))
+                    at, deleted, _ = _left_normalise(reference, ref_i % n, deleted, "")
+                    variant = Variant(DELETION, at + 1, deleted, "")
                     found.setdefault(
                         (variant.kind, variant.position, variant.ref, variant.alt),
                         variant,
@@ -309,10 +328,9 @@ def variants_from_reads(
                 ref_i += count
             elif op == "I":
                 if usable:
-                    variant = Variant(
-                        INSERTION, ref_i % n + 1, "",
-                        sequence[query_i : query_i + count],
-                    )
+                    at, _, inserted = _left_normalise(
+                        reference, ref_i % n, "", sequence[query_i : query_i + count])
+                    variant = Variant(INSERTION, at + 1, "", inserted)
                     found.setdefault(
                         (variant.kind, variant.position, variant.ref, variant.alt),
                         variant,

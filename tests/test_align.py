@@ -21,7 +21,7 @@ from slothgene.align.variants import (MINOR, PERFECT, STRUCTURAL,
 from slothgene.io import ab1, registry
 from slothgene.io.fasta import Read
 from slothgene.seq.coords import reverse_complement as rc
-from .conftest import RUNS, clones, design, traces
+from .conftest import RUNS, clones, design, require_private, traces
 
 #: Index into RUNS for the rounds used below, named by what they demonstrate.
 ALL_CORRECT = 1            # every clone matches the design
@@ -36,6 +36,7 @@ def _assembly(path):
 @pytest.fixture(scope="module")
 def references():
     """The design each sequencing round was compared against, by run index."""
+    require_private()
     return {i: registry.read(design(i)) for i in range(len(RUNS))}
 
 
@@ -370,3 +371,103 @@ def test_trace_channels_follow_the_files_own_dye_order():
     channels = ab1.traces(traces(ONE_SHORT, clone=1)[1])
     lengths = {len(v) for k, v in channels.items() if k != "_peaks"}
     assert len(lengths) == 1 and lengths.pop() == 24024
+
+
+# -- regressions -----------------------------------------------------------
+
+def _reverse_cds_record():
+    """A record whose only CDS reads ATG CAT TAA on the reverse strand."""
+    from slothgene.seq.feature import Feature
+    from slothgene.seq.record import Record
+
+    sequence = "GGGG" + "TTAATGCAT" + "GGGG"
+    record = Record.from_string(sequence, name="rev")
+    record.features.append(
+        Feature.from_span("orf", 4, 13, len(sequence), type="CDS", strand=-1))
+    return record
+
+
+def test_reverse_strand_codons_are_complemented():
+    """A codon on the reverse strand is read off the reverse strand.
+
+    Taking the forward bases in coding order reverses the codon without
+    complementing it, which turns His into Val and reports the wrong
+    consequence for every variant in every reverse-strand CDS.
+    """
+    from slothgene.align.variants import SNV, Variant, annotate_consequences
+
+    record = _reverse_cds_record()
+    assert record.features[0].extract(record.sequence, circular=False) == "ATGCATTAA"
+
+    # Position 8 is the third base of codon 2 (His). On the reverse strand
+    # A->C makes CAT into CAG: Gln, a missense change.
+    missense = annotate_consequences(
+        Variant(SNV, 8, "A", "C"), record)
+    assert [c.effect for c in missense] == ["missense"]
+    assert "H2Q" in missense[0].description
+
+    # A->G leaves CAT as CAC, which is still His.
+    silent = annotate_consequences(Variant(SNV, 8, "A", "G"), record)
+    assert [c.effect for c in silent] == ["synonymous"]
+
+
+def test_variants_from_a_trimmed_reverse_read_use_the_right_base():
+    """Trimming is applied after orientation, so the window is mirrored.
+
+    Indexing the untrimmed read with a trimmed offset reports whichever base
+    happens to sit there, which on a reverse-strand read is neither the right
+    base nor the right position.
+    """
+    import random
+
+    from slothgene.io.fasta import Read
+    from slothgene.seq import coords
+    from slothgene.seq.record import Record
+    from slothgene.align.reads import align_read, variants_from_reads
+
+    random.seed(11)
+    reference = "".join(random.choice("ACGT") for _ in range(900))
+    record = Record.from_string(reference, name="ref", circular=True)
+
+    at = 400                                    # a substitution the read sees
+    was = reference[at]
+    now = {"A": "C", "C": "A", "G": "T", "T": "G"}[was]
+    insert = reference[300:600]
+    insert = insert[: at - 300] + now + insert[at - 300 + 1 :]
+
+    # Junk at both ends, so Mott trimming has something to remove, and the
+    # whole read reverse-complemented so the trim window has to be mirrored.
+    junk = "".join(random.choice("ACGT") for _ in range(40))
+    oriented = junk + insert + junk[:25]
+    read = Read(
+        name="r", sequence=coords.reverse_complement(oriented),
+        quality=[40] * len(oriented),
+        annotations={"trim": (25, 25 + len(insert))},
+    )
+    alignment = align_read(read, reference)
+    assert alignment.placed and alignment.strand < 0
+
+    called = variants_from_reads([alignment], record)
+    assert [(v.position, v.ref, v.alt) for v in called] == [(at + 1, was, now)]
+
+
+@pytest.mark.parametrize("inserted, effect, text", [
+    ("A", "frameshift", "1 bp"),
+    ("AAA", "inframe_insertion", "1 residue"),
+    ("AAAAAA", "inframe_insertion", "2 residue"),
+])
+def test_an_insertion_is_judged_by_its_own_length(inserted, effect, text):
+    """How much is inserted and how much reference it covers are different
+    numbers: an insertion sits between two bases and covers neither."""
+    from slothgene.align.variants import INSERTION, Variant, annotate_consequences
+    from slothgene.seq.feature import Feature
+    from slothgene.seq.record import Record
+
+    sequence = "GGGG" + "ATGAAACCCGGGTTTTAA" + "GGGG"
+    record = Record.from_string(sequence, name="t")
+    record.features.append(
+        Feature.from_span("orf", 4, 22, len(sequence), type="CDS", strand=1))
+
+    called = annotate_consequences(Variant(INSERTION, 10, "", inserted), record)
+    assert [c.effect for c in called] == [effect]
+    assert text in called[0].description

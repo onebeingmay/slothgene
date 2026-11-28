@@ -19,13 +19,13 @@ predict success rates.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from itertools import permutations
+from itertools import permutations, product as combinations_of
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from ..design import tm as thermo
 from ..seq.coords import reverse_complement
 from ..seq.dseq import Dseq
-from ..seq.feature import Feature
+from ..seq.feature import Feature, Segment, reframe
 from ..seq.record import Record
 from .ligation import MAX_FRAGMENTS, Part, Product
 
@@ -171,14 +171,27 @@ def _occurs_internally(body: str, probe: str, tolerance: int) -> bool:
     return False
 
 
+#: How many orders to try before giving up on trying each part both ways.
+ORIENTATION_BUDGET = 4096
+
+
+def _search_size(n: int, ways: int) -> int:
+    """Orders to try for ``n`` free parts, each placed ``ways`` ways round."""
+    total = ways ** n
+    for k in range(2, n + 1):
+        total *= k
+    return total
+
+
 def _assemble(order: Sequence[Part], min_homology: int, max_homology: int
-              ) -> Optional[Tuple[str, List[Overlap], List[Feature]]]:
+              ) -> Optional[Tuple[str, List[Overlap], List[Feature], List[int]]]:
     """Glue an ordered set of fragments into a circle, or give up."""
     overlaps: List[Overlap] = []
+    starts: List[int] = [0]
     sequence = order[0].seq.watson
-    features: List[Feature] = []
-    for f in order[0].features:
-        features.append(f)
+    # Copies, never the parts' own features: these get clipped below, and the
+    # parts hold the live features of a cached document.
+    features: List[Feature] = [_placed(f, 0, len(sequence)) for f in order[0].features]
     offset = len(sequence)
 
     for previous, current in zip(order, order[1:]):
@@ -193,15 +206,9 @@ def _assemble(order: Sequence[Part], min_homology: int, max_homology: int
         )
         addition = current.seq.watson[size:]
         base = offset - size
+        starts.append(base)
         for f in current.features:
-            start, end = f.span
-            moved = Feature.from_span(
-                f.name, start + base, end + base, base + len(current) + 1,
-                type=f.type, strand=f.strand, qualifiers=dict(f.qualifiers),
-            )
-            for seg in moved.segments:
-                seg.color = f.color
-            features.append(moved)
+            features.append(_placed(f, base, base + len(current) + 1))
         sequence += addition
         offset = len(sequence)
 
@@ -214,7 +221,70 @@ def _assemble(order: Sequence[Part], min_homology: int, max_homology: int
         Overlap(order[-1].name, order[0].name, closing, shared,
                 thermo.tm(shared) if len(shared) > 5 else 0.0)
     )
-    return sequence[:-closing], overlaps, features
+    product = sequence[:-closing]
+    size = len(product)
+    # The closing homology is trimmed off the end, but those bases are not
+    # gone: they are the same bases the circle starts with, which is what
+    # made it close.  So anything annotated over the tail continues at the
+    # origin rather than being cut short there.
+    def moved(seg: Segment, a: int, b: int) -> Segment:
+        return Segment(a, b, color=seg.color, translated=seg.translated,
+                       name=seg.name)
+
+    kept, seen = [], set()
+    for f in features:
+        if len(f) > size:
+            # Longer than the circle it sits on, so there is no turn of the
+            # circle it fits in; this one really is cut short.
+            f.segments = [s for s in f.segments if s.start < size]
+            if not f.segments:
+                continue
+            for seg in f.segments:
+                seg.end = min(seg.end, size)
+            reframe(f, 0)
+        else:
+            pieces: List[Segment] = []
+            for s in f.segments:
+                if s.start < size < s.end:
+                    pieces += [moved(s, s.start, size), moved(s, 0, s.end - size)]
+                elif s.start >= size:
+                    pieces.append(moved(s, s.start - size, s.end - size))
+                else:
+                    pieces.append(s)
+            f.segments = pieces
+            f.wraps = any(b.start < a.start for a, b in zip(pieces, pieces[1:]))
+        # The homology arm belongs to both the first part and the last, so
+        # whatever is annotated on it arrives twice and lands on the same
+        # bases both times.
+        key = (f.name, f.type, f.strand,
+               tuple(s.as_tuple() for s in f.segments))
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append(f)
+    return product, overlaps, kept, starts
+
+
+def _placed(f: Feature, base: int, length: int) -> Feature:
+    """A copy of ``f`` moved ``base`` bases along a molecule of ``length``."""
+    if f.is_multi_segment:
+        # Each piece moves on its own; the gaps between them are the point.
+        return Feature(
+            name=f.name, type=f.type, strand=f.strand,
+            qualifiers=dict(f.qualifiers),
+            joined=f.joined,
+            segments=[Segment(s.start + base, s.end + base, color=s.color,
+                              translated=s.translated, name=s.name)
+                      for s in f.segments],
+        )
+    start, end = f.span
+    moved = Feature.from_span(
+        f.name, start + base, end + base, max(length, 1),
+        type=f.type, strand=f.strand, qualifiers=dict(f.qualifiers),
+    )
+    for seg in moved.segments:
+        seg.color = f.color
+    return moved
 
 
 def gibson(
@@ -228,6 +298,19 @@ def gibson(
         p if isinstance(p, Part) else Part.from_record(p) for p in parts
     ]
     warnings: List[str] = []
+
+    # A circle has no ends for the exonuclease to chew back; treating position
+    # 0 as a pair of free ends invents a junction that cannot happen.
+    closed = [
+        p.name for p, original in zip(resolved, parts)
+        if getattr(original, "circular", False) or p.seq.circular
+    ]
+    if closed:
+        return GibsonResult(
+            [], [], [],
+            [f"{name} is circular; cut or amplify it first, because a closed "
+             f"plasmid has no ends to assemble" for name in closed],
+        )
     if len(resolved) > MAX_FRAGMENTS:
         warnings.append(
             f"{len(resolved)} fragments exceeds the search limit of "
@@ -241,24 +324,34 @@ def gibson(
     seen: set = set()
 
     first, *rest = resolved
+    turns = (False, True)
+    if _search_size(len(rest), 2) > ORIENTATION_BUDGET:
+        turns = (False,)
+        warnings.append(
+            f"{len(resolved)} fragments is too many to try both orientations "
+            f"of each; they were assembled as given")
     for tail in permutations(rest):
-        order = [first] + list(tail)
-        built = _assemble(order, min_homology, max_homology)
-        if built is None:
-            continue
-        sequence, overlaps, features = built
-        key = min(sequence, reverse_complement(sequence))
-        if key in seen:
-            continue
-        seen.add(key)
-        all_overlaps.extend(overlaps)
-        products.append(
-            Product(
-                parts=[(p.name, 1) for p in order],
-                seq=Dseq.from_string(sequence, circular=True),
-                circular=True, features=features,
+        for flipped in combinations_of(turns, repeat=len(tail)):
+            order = [first] + [p.reverse_complement() if t else p
+                               for p, t in zip(tail, flipped)]
+            built = _assemble(order, min_homology, max_homology)
+            if built is None:
+                continue
+            sequence, overlaps, features, starts = built
+            key = min(sequence, reverse_complement(sequence))
+            if key in seen:
+                continue
+            seen.add(key)
+            all_overlaps.extend(overlaps)
+            products.append(
+                Product(
+                    parts=[(first.name, 1)] + [
+                        (p.name, -1 if t else 1) for p, t in zip(tail, flipped)],
+                    seq=Dseq.from_string(sequence, circular=True),
+                    circular=True, starts=starts, overlaps=list(overlaps),
+                    features=features,
+                )
             )
-        )
 
     for overlap in all_overlaps:
         if overlap.tm and overlap.tm < MIN_JUNCTION_TM:

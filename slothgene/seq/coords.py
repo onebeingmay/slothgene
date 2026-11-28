@@ -53,7 +53,11 @@ def split_at_origin(start: int, end: int, length: int) -> List[Interval]:
     i.e. the piece that starts at ``start`` comes first.
     """
     start = normalize(start, length)
-    end_n = normalize(end, length) if end != length else length
+    # An interval finishing on the origin ends at ``length``: read as 0 it
+    # would come back as an empty tail piece, which ``span_length`` -- which
+    # counts the same interval as running right up to the origin -- does not.
+    end_n = (length if end == length or (end == 0 and start > 0)
+             else normalize(end, length))
     if start < end_n:
         return [(start, end_n)]
     if start == end_n:
@@ -101,8 +105,18 @@ def rotate(seq: str, offset: int) -> str:
 
 
 def shift_interval(start: int, end: int, delta: int, length: int) -> Interval:
-    """Translate an interval by ``delta`` around the circle."""
-    return normalize(start + delta, length), normalize(end + delta, length)
+    """Translate an interval by ``delta`` around the circle.
+
+    The end is carried along as a span rather than normalised on its own:
+    an interval finishing exactly at the origin ends at ``length``, and
+    normalising that to ``0`` turns it into an empty or wrapping interval.
+    """
+    span = span_length(start, end, length)
+    begin = normalize(start + delta, length)
+    finish = begin + span
+    # A span covering the whole circle keeps its end: brought back it would
+    # land on its own start, which reads as empty.
+    return begin, finish - length if finish > length and span < length else finish
 
 
 def merge_intervals(intervals: Iterable[Interval], length: int) -> List[Interval]:

@@ -135,6 +135,9 @@ def parse_features(xml_bytes: bytes, length: int) -> List[Feature]:
                 strand=strand,
                 qualifiers=qualifiers,
                 wraps=wraps,
+                # SnapGene writes a wrapping span as one <Segment>, so more
+                # than one is always a feature drawn in pieces.
+                joined=len(node.findall("Segment")) > 1,
                 detection=node.get("detectionMode"),
             )
         )
@@ -242,9 +245,16 @@ def _features_xml(record: Record) -> bytes:
         if f.detection:
             attrs["detectionMode"] = f.detection
         node = ET.SubElement(root, "Feature", attrs)
-        if f.wraps and len(f.segments) == 2:
-            # Re-join the origin-split pieces into SnapGene's wrapping range.
-            a, b = f.segments[0], f.segments[1]
+        a, b = (f.segments + [None, None])[:2]
+        rejoin = (
+            record.circular and len(f.segments) == 2 and b is not None
+            and a.end == len(record) and b.start == 0
+            and (a.color, a.translated, a.name) == (b.color, b.translated, b.name)
+        )
+        if rejoin:
+            # One span cut by the origin goes back together as SnapGene's
+            # wrapping range.  Two exons that merely sit at either end do
+            # not, or the intron between them disappears.
             seg_attrs = {"range": f"{a.start + 1}-{b.end}", "type": "standard"}
             if a.color:
                 seg_attrs["color"] = a.color
@@ -289,6 +299,11 @@ def write(record: Record, path: str | Path) -> Path:
     flags = 1 if record.circular else 0
     # Bit 1 marks the sequence as double-stranded, which SnapGene expects.
     flags |= 0b10
+    # The methylation bits decide whether a dam/dcm-blocked enzyme cuts, so
+    # dropping them on write silently changes the next digest's answer.
+    for bit, key in ((0b00100, "dam"), (0b01000, "dcm"), (0b10000, "ecoki")):
+        if record.annotations.get(key):
+            flags |= bit
     chunks = [
         _block(BLOCK_DESCRIPTOR, MAGIC + bytes([0, 1, 0, 0x0F, 0, 0x14])),
         _block(BLOCK_SEQUENCE, bytes([flags]) + record.sequence.lower().encode("ascii")),

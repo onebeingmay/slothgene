@@ -22,7 +22,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from ..enzymes.enzyme import Enzyme, find_sites, load_enzymes
 from ..seq.coords import reverse_complement
 from ..seq.dseq import Dseq
-from ..seq.feature import Feature
+from ..seq.feature import Feature, Segment
 from ..seq.record import Record
 from .ends import End, Seal, compatible, left_end, right_end, seal
 
@@ -52,17 +52,33 @@ class Part:
         return right_end(self.seq, phosphate=self.phosphate_5, origin=self.origin)
 
     def reverse_complement(self) -> "Part":
-        n = len(self)
-        flipped = []
+        """The same molecule read from the other end, annotation and all.
+
+        Turning it over makes Crick the new Watson strand, and on a sticky
+        end the two strands are staggered: a feature mapped as though they
+        lined up slides by the width of the overhang, which on a coding
+        sequence is a frameshift.  Nothing catches it either, because
+        flipping twice makes the same error in both directions.
+        """
+        crick_len, ovhg = len(self.seq.crick), self.seq.ovhg
+        flipped: List[Feature] = []
         for f in self.features:
-            start, end = f.span
-            nf = Feature.from_span(
-                f.name, max(0, n - end), n - start, n,
-                type=f.type, strand=-f.strand, qualifiers=dict(f.qualifiers),
-            )
-            for seg in nf.segments:
-                seg.color = f.color
-            flipped.append(nf)
+            moved = []
+            for s in f.segments:
+                low = max(0, min(crick_len, crick_len - s.end + ovhg))
+                high = max(0, min(crick_len, crick_len - s.start + ovhg))
+                if high > low:
+                    moved.append(Segment(low, high, color=s.color,
+                                         translated=s.translated, name=s.name))
+            if not moved:
+                continue            # it lived entirely on an end that is gone
+            moved.reverse()         # back into ascending order
+            flipped.append(Feature(
+                name=f.name, type=f.type, segments=moved, strand=-f.strand,
+                qualifiers=dict(f.qualifiers), detection=f.detection,
+                joined=f.joined,
+                source=f.source, identity=f.identity,
+            ))
         return Part(
             name=self.name, seq=self.seq.rc(), phosphate_5=self.phosphate_5,
             features=flipped, origin=self.origin,
@@ -101,7 +117,13 @@ class Product:
     parts: List[Tuple[str, int]]            # (name, orientation)
     seq: Dseq
     circular: bool
+    #: Where each part begins in the product, 0-based; the seam before part
+    #: ``i`` therefore sits at ``starts[i]``, and the closing seam at 0.
+    starts: List[int] = field(default_factory=list)
     junctions: List[Junction] = field(default_factory=list)
+    #: Gibson has no junctions to report, only the homology each seam rests
+    #: on; it fills these instead, in the same order round the circle.
+    overlaps: List = field(default_factory=list)
     features: List[Feature] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
 
@@ -187,6 +209,7 @@ def _join(parts: Sequence[Tuple[Part, int]], circular: bool,
     sequence = parts[0][0].seq
     junctions: List[Junction] = []
     features: List[Feature] = []
+    starts: List[int] = [0]
     offset = 0
     for f in parts[0][0].features:
         features.append(f.shifted(0, max(1, len(parts[0][0]))))
@@ -203,6 +226,18 @@ def _join(parts: Sequence[Tuple[Part, int]], circular: bool,
                      regenerated=_junction_sites(sequence, current.seq, watch))
         )
         for f in current.features:
+            if f.is_multi_segment:
+                # Each piece slides along on its own; the outer span would
+                # take the gaps between them with it.
+                features.append(Feature(
+                    name=f.name, type=f.type, strand=f.strand,
+                    qualifiers=dict(f.qualifiers), joined=f.joined,
+                    segments=[Segment(s.start + offset, s.end + offset,
+                                      color=s.color, translated=s.translated,
+                                      name=s.name)
+                              for s in f.segments],
+                ))
+                continue
             start, end = f.span
             moved = Feature.from_span(
                 f.name, start + offset, end + offset, offset + len(current) + 1,
@@ -212,6 +247,7 @@ def _join(parts: Sequence[Tuple[Part, int]], circular: bool,
                 seg.color = f.color
             features.append(moved)
         sequence = sequence + current.seq
+        starts.append(offset)
         offset += len(current)
 
     if circular:
@@ -232,7 +268,7 @@ def _join(parts: Sequence[Tuple[Part, int]], circular: bool,
 
     return Product(
         parts=[(p.name, s) for p, s in parts], seq=sequence,
-        circular=circular, junctions=junctions, features=features,
+        circular=circular, starts=starts, junctions=junctions, features=features,
     )
 
 
@@ -331,12 +367,16 @@ def _canonical(product: Product) -> str:
     """A rotation- and strand-independent signature, for deduplication."""
     watson = product.seq.watson
     if product.circular:
+        # Generators, not lists: materialising every rotation of a 15 kb
+        # product costs half a gigabyte for a string we throw away.
         doubled = watson + watson
-        rotations = [doubled[i : i + len(watson)] for i in range(len(watson))]
         flipped = reverse_complement(watson)
         doubled_rc = flipped + flipped
-        rotations += [doubled_rc[i : i + len(watson)] for i in range(len(watson))]
-        return min(rotations)
+        length = len(watson)
+        return min(
+            min(doubled[i : i + length] for i in range(length)),
+            min(doubled_rc[i : i + length] for i in range(length)),
+        )
     return min(watson, reverse_complement(watson))
 
 

@@ -238,11 +238,12 @@ def restriction_tail(enzyme, guard: int = DEFAULT_GUARD) -> str:
     The guard bases are not decoration: a site sitting flush against the end
     of a PCR product is cut inefficiently or not at all.
     """
-    from ..enzymes.enzyme import Enzyme, get
+    from ..enzymes.enzyme import Enzyme, _concrete, get
 
     enz = enzyme if isinstance(enzyme, Enzyme) else get(str(enzyme))
-    site = enz.site.replace("N", "A")
-    return (GUARD_SEQUENCE * 2)[:guard] + site
+    # A degenerate site such as AccI's GTMKAC has to be spelled out: nobody
+    # can order an oligo with an M in it.
+    return (GUARD_SEQUENCE * 2)[:guard] + _concrete(enz.site)
 
 
 def gibson_tails(
@@ -260,19 +261,26 @@ def gibson_tails(
 
 
 def typeiis_tails(
-    enzyme, overhang: str, *, spacer: str = "A", guard: int = 5
+    enzyme, overhang: str, *, spacer: Optional[str] = None, guard: int = 5
 ) -> str:
     """A Type IIS tail: guard, recognition site, spacer, then the overhang.
 
     The enzyme cuts outside its own site, so this layout places the designed
-    four-base overhang exactly where the cut lands.
+    four-base overhang exactly where the cut lands.  How far outside differs
+    per enzyme -- BsaI cuts 1 base past its site, BbsI 2 -- so the spacer is
+    derived from the enzyme rather than assumed.
     """
-    from ..enzymes.enzyme import Enzyme, get
+    from ..enzymes.enzyme import Enzyme, _concrete, get
 
     enz = enzyme if isinstance(enzyme, Enzyme) else get(str(enzyme))
     if not enz.is_type_iis:
         raise ValueError(f"{enz.name} is not a Type IIS enzyme")
-    return (GUARD_SEQUENCE * 2)[:guard] + enz.site + spacer + overhang.upper()
+    # The designed overhang has to start at the *first* cut along the top
+    # strand: that is f5 for a 5' overhang but f3 for a 3' one, and 84 of the
+    # Type IIS enzymes here cut the bottom strand first.
+    reach = min(enz.f5, enz.f3)
+    pad = spacer if spacer is not None else "A" * max(0, reach - enz.site_length)
+    return (GUARD_SEQUENCE * 2)[:guard] + _concrete(enz.site) + pad + overhang.upper()
 
 
 def check_internal_sites(sequence: str, enzyme) -> List[int]:

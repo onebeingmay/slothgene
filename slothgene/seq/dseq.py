@@ -77,7 +77,12 @@ class Dseq:
 
     @classmethod
     def from_string(cls, seq: str, circular: bool = False) -> "Dseq":
-        """Blunt, fully double-stranded molecule from a single string."""
+        """Blunt, fully double-stranded molecule from a single string.
+
+        Upper-cased on the way in: every reader does the same, and a
+        lower-case sequence silently matches no enzyme site and no primer.
+        """
+        seq = seq.upper()
         return cls(seq, reverse_complement(seq), 0, circular=circular)
 
     # -- geometry --------------------------------------------------------

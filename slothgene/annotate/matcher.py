@@ -230,7 +230,13 @@ def resolve(hits: Iterable[Hit], length: int) -> List[Hit]:
         for other in kept:
             if hit.strand != other.strand:
                 continue
-            overlap = min(hit.end, other.end) - max(hit.start, other.start)
+            # A hit running past the origin is stored with ``end > length``,
+            # so one that starts just after the origin has to be lifted into
+            # the same frame before the two can be compared at all.
+            overlap = max(
+                min(hit.end, other.end + shift) - max(hit.start, other.start + shift)
+                for shift in (-length, 0, length)
+            )
             if overlap <= 0:
                 continue
             same_entry = (

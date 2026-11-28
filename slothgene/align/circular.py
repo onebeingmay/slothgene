@@ -112,7 +112,9 @@ def _smooth_argmax(votes: Counter, n: int, window: int) -> Tuple[int, int, float
         for d in range(-window, window + 1):
             total += votes.get((offset + d) % n, 0)
         totals[offset] = total
-    best = max(totals, key=lambda o: totals[o])
+    # Ties happen when an indel splits the votes; prefer the offset that
+    # actually carried votes over a neighbour that only borrowed them.
+    best = max(totals, key=lambda o: (totals[o], votes.get(o, 0)))
     # The background must be measured over EVERY offset, not just those that
     # received a vote. A clean match puts nearly all votes on one offset, so a
     # median taken over voted offsets alone equals the peak and the ratio test

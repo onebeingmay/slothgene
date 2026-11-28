@@ -113,7 +113,15 @@ class CutSite:
 
     @property
     def delta(self) -> int:
-        return self.crick_cut - self.watson_cut
+        """How far apart the two nicks are, signed as the enzyme defines it.
+
+        Taken from the enzyme rather than subtracted from the two stored
+        positions: on a circle those are each brought inside the molecule on
+        their own, so a four-base overhang lying across position 0 would
+        otherwise read as a 3' overhang most of the plasmid wide.  Both
+        strand matches preserve ``f3 - f5``.
+        """
+        return self.enzyme.delta
 
     @property
     def overhang_type(self) -> str:
@@ -128,8 +136,9 @@ class CutSite:
         if self.delta == 0:
             return ""
         n = len(sequence)
-        lo, hi = sorted((self.watson_cut, self.crick_cut))
-        return "".join(sequence[i % n] for i in range(lo, hi))
+        start = self.watson_cut if self.delta > 0 else self.crick_cut
+        return "".join(sequence[(start + i) % n]
+                       for i in range(abs(self.delta)))
 
     def __repr__(self) -> str:
         strand = "+" if self.site_strand > 0 else "-"
@@ -263,6 +272,11 @@ def get(name: str) -> Enzyme:
     canonical = resolve(name)
     if canonical and canonical in table:
         return table[canonical]
+    # People type what is written on the tube, not what REBASE capitalises.
+    folded = {key.lower(): key for key in table}
+    key = folded.get((canonical or name).strip().lower())
+    if key:
+        return table[key]
     raise KeyError(f"unknown enzyme {name!r}")
 
 

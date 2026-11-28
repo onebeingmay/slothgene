@@ -157,3 +157,182 @@ def test_gel_flags_unresolvable_neighbours():
 
 def test_ladder_available():
     assert len(gel.ladder("1kb_plus")) == 15
+
+
+# -- regressions -----------------------------------------------------------
+
+def test_one_cut_on_a_circle_keeps_the_features():
+    """Linearising a plasmid with a single cut must carry its annotation.
+
+    A single cut makes a fragment whose start and end are the same position,
+    which reads as an empty span unless the full circle is spelled out.
+    """
+    from slothgene.seq.feature import Feature
+    from slothgene.seq.record import Record
+
+    sequence = "AAAA" + "GAATTC" + "T" * 40 + "CCCC"
+    record = Record.from_string(sequence, name="p", circular=True)
+    record.features.append(
+        Feature.from_span("marker", 20, 40, len(sequence), type="CDS"))
+    record.features.append(
+        Feature.from_span("spans origin", 50, 6, len(sequence), type="misc"))
+
+    cut = digest(record, ["EcoRI"])
+    assert cut.lengths == [len(sequence)]
+    names = [f.name for f in cut.fragments[0].features]
+    assert "marker" in names
+    # The origin-spanning feature survives as both of its halves.
+    assert names.count("spans origin") == 2
+
+
+@pytest.mark.parametrize("sequence, blocked", [
+    ("TTTTCCAGGGTCCTTTT", False),   # shares one unmethylated outer base
+    ("TTTTCCAGGTCCTTTT", True),     # the methylated C sits inside GGTCC
+])
+def test_dcm_blocks_only_when_the_methyl_group_is_in_the_site(sequence, blocked):
+    """Touching a Dcm site is not the same as carrying its methyl group."""
+    from slothgene.enzymes import methylation
+
+    call = methylation.call(
+        "AvaII", sequence.index("GGTCC"), 5, sequence,
+        circular=False, dam=False, dcm=True,
+    )
+    assert call.cuts is not blocked
+
+
+def test_sau3ai_is_not_dam_blocked():
+    """Sau3AI shares MboI's site but not its sensitivity, whatever the casing."""
+    from slothgene.enzymes import methylation
+
+    for name in ("Sau3AI", "sau3ai"):
+        assert get(name).name == "Sau3AI"
+    sequence = "AAAGATCAAA"
+    assert methylation.call("Sau3AI", 3, 4, sequence,
+                            circular=False, dam=True, dcm=False).cuts
+    assert not methylation.call("MboI", 3, 4, sequence,
+                                circular=False, dam=True, dcm=False).cuts
+
+
+def test_enzymes_resolve_however_they_are_typed():
+    assert get("kpni").name == "KpnI" and get("ECORI").name == "EcoRI"
+    with pytest.raises(KeyError):
+        get("NotAnEnzymeI")
+
+
+def test_two_sites_cutting_the_same_bases_are_one_cut():
+    """A Type IIS enzyme reaches outside its own site.
+
+    Two sites that do not touch can still be breaking the same few bases,
+    and whichever goes first takes the other's substrate with it.  Counted
+    twice, the fragments add up to more than the molecule they came from.
+    """
+    import random
+
+    from slothgene.enzymes.enzyme import find_sites, get
+    from slothgene.seq.coords import reverse_complement
+    from slothgene.seq.record import Record
+
+    random.seed(7)
+    j = lambda n: "".join(random.choice("ACGT") for _ in range(n))
+    seen = {}
+    for gap in range(0, 12):
+        sequence = (j(300) + "GGTCTCA" + j(gap)
+                    + reverse_complement("GGTCTCA") + j(300))
+        record = Record.from_string(sequence, name="p", circular=True)
+        if len(find_sites(get("BsaI"), sequence)) != 2:
+            continue
+        result = digest(record, ["BsaI"])
+        assert sum(result.lengths) == len(sequence), gap
+        seen[gap] = len(result.sites)
+
+    # Facing sites four bases apart cut at exactly the same place.
+    assert seen[4] == 1
+    # Far enough apart and both cuts are real.
+    assert seen[11] == 2
+
+
+def test_no_rotation_changes_the_digest(plasmid):
+    """Every rotation, not a handful of them.
+
+    A cut's two nicks are each brought inside the molecule on their own, so
+    an overhang lying across position 0 reads as a 3' overhang most of the
+    plasmid wide -- and the cut is thrown away as clashing with its
+    neighbour.  Eight offsets out of ten thousand did that, and the five
+    this suite used to try missed them all by a base.
+    """
+    n = len(plasmid)
+    for enzymes in (["EcoRI", "KpnI"], ["EcoRI", "KpnI", "SmaI"], ["BsaI"]):
+        want = sorted(digest(plasmid, enzymes).lengths)
+        # Every offset that puts the origin on or beside a cut, plus a
+        # stride over the rest: the failure is a few bases wide.
+        near = {(c.watson_cut + k) % n
+                for c in digest(plasmid, enzymes).sites
+                for k in range(-8, 9)}
+        for offset in sorted(near | set(range(0, n, 211))):
+            result = digest(plasmid.rotated(offset), enzymes)
+            assert sorted(result.lengths) == want, (enzymes, offset)
+            assert sum(result.lengths) == n, (enzymes, offset)
+
+
+def test_a_cut_on_the_origin_keeps_its_overhang(plasmid):
+    """The bases between the nicks have to be read round the circle."""
+    for offset in (10564, 10565, 10566, 10540, 10541):
+        result = digest(plasmid.rotated(offset), ["EcoRI", "KpnI"])
+        assert len(result.sites) == 2, offset
+        kinds = {s.enzyme.name: (s.overhang_type,
+                                 s.overhang(plasmid.rotated(offset).sequence))
+                 for s in result.sites}
+        assert kinds["EcoRI"] == ("5'", "AATT"), (offset, kinds)
+        assert kinds["KpnI"][0] == "3'" and len(kinds["KpnI"][1]) == 4
+
+
+def test_a_fragment_ending_on_the_last_base_does_not_wrap(plasmid):
+    """Brought inside the molecule, an end at n reads as 0 -- the origin."""
+    cut = digest(plasmid.rotated(10563), ["EcoRI", "KpnI"])
+    ends = sorted((f.start, f.end, f.wraps_origin) for f in cut.fragments)
+    assert ends == [(0, 10601, False), (10601, 10623, False)]
+    assert sum(f.end - f.start for f in cut.fragments) == len(plasmid)
+
+
+def test_a_cut_inside_an_intron_severs_the_coding_sequence():
+    """A joined CDS cut between its exons is two pieces, not one feature.
+
+    Linearised at the cut, the downstream exon comes *first* and the upstream
+    one last.  Carried across as a single joined feature they read as a
+    spliced CDS running the wrong way round -- a protein that does not exist,
+    annotated with no sign that anything was cut.
+    """
+    import random
+
+    from slothgene.seq.feature import Feature, Segment
+    from slothgene.seq.record import Record
+
+    random.seed(5)
+    for _ in range(200):
+        sequence = "".join(random.choice("ACGT") for _ in range(1000))
+        sequence = sequence[:300] + "GAATTC" + sequence[306:]
+        if sequence.count("GAATTC") == 1:
+            break
+    assert sequence.count("GAATTC") == 1
+
+    record = Record.from_string(sequence, name="introncut", circular=True)
+    record.features.append(Feature(
+        name="split CDS", type="CDS", strand=1, joined=True,
+        segments=[Segment(100, 200), Segment(400, 500)],
+        qualifiers={"codon_start": "1", "translation": "MKVL"}))
+
+    fragment, = digest(record, ["EcoRI"], respect_methylation=False).fragments
+    pieces = [f for f in fragment.features if f.name == "split CDS"]
+    assert len(pieces) == 2, [
+        [(s.start, s.end) for s in f.segments] for f in pieces]
+    # In the order they lie on the opened molecule: exon 2 first, since the
+    # cut at 301 is upstream of it.
+    assert [(f.segments[0].start, f.segments[0].end) for f in pieces] \
+        == [(99, 199), (799, 899)]
+    for piece in pieces:
+        assert len(piece.segments) == 1 and not piece.joined
+        assert piece.qualifiers["slothgene_truncated"] == "true"
+        assert "translation" not in piece.qualifiers
+    # 100 coding bases precede the downstream exon, so its first whole codon
+    # starts two bases in; the upstream one still starts in frame.
+    assert [p.qualifiers["codon_start"] for p in pieces] == [3, "1"]

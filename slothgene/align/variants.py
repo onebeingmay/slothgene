@@ -194,11 +194,31 @@ def annotate_consequences(variant: Variant, record: Record) -> List[Consequence]
     n = len(record)
     pos0 = variant.position - 1
     out: List[Consequence] = []
-    size = len(variant.ref or variant.alt)
+    # An insertion sits between two reference bases and covers neither, so
+    # its span is one position wide however long the inserted run is.
+    # Two different numbers: how many bases the variant changes, and how much
+    # reference it sits on.  An insertion is between two bases and covers
+    # neither, however long it is.
+    indel = len(variant.ref or variant.alt)
+    size = len(variant.ref) if variant.ref else 1
     span = (pos0, coords.normalize(pos0 + max(size, 1), n))
 
     for feature in record.features:
-        if not coords.overlaps(feature.span, span, n):
+        # A whole-circle feature reads as start == end, which is also how an
+        # empty one reads; taken at face value it covers nothing.
+        outer = ((0, n) if feature.start == feature.end and len(feature)
+                 else feature.span)
+        if not coords.overlaps(outer, span, n):
+            continue
+        # A multi-segment feature only covers its segments; the bounding span
+        # also covers the introns between them.
+        if feature.is_multi_segment and not any(
+            coords.overlaps((s.start, s.end), span, n) for s in feature.segments
+        ):
+            out.append(
+                Consequence(feature.name, feature.type, "intronic",
+                            description=f"between segments of {feature.name}")
+            )
             continue
         if feature.type not in ("CDS", "gene"):
             offset = _offset_within(feature, pos0, n)
@@ -227,17 +247,17 @@ def annotate_consequences(variant: Variant, record: Record) -> List[Consequence]
             codon_positions = mapping[codon_index * 3 : codon_index * 3 + 3]
             if len(codon_positions) < 3:
                 continue
-            ref_codon = "".join(record.sequence[p] for p in codon_positions)
+            # ``codon_positions`` are forward-strand indices in coding order,
+            # so a reverse-strand codon is already reversed and only needs each
+            # base complemented to read 5'->3' along the feature.
+            bases = [record.sequence[p] for p in codon_positions]
+            if feature.strand < 0:
+                bases = [coords.complement(b) for b in bases]
+            ref_codon = "".join(bases)
             alt_base = variant.alt if feature.strand > 0 else coords.complement(variant.alt)
             alt_codon = ref_codon[:frame] + alt_base + ref_codon[frame + 1 :]
-            if feature.strand < 0:
-                ref_codon_t = coords.reverse_complement(
-                    coords.reverse_complement(ref_codon))
-                alt_codon_t = alt_codon
-            else:
-                ref_codon_t, alt_codon_t = ref_codon, alt_codon
-            ref_aa = str(Seq(ref_codon_t).translate())
-            alt_aa = str(Seq(alt_codon_t).translate())
+            ref_aa = str(Seq(ref_codon).translate())
+            alt_aa = str(Seq(alt_codon).translate())
             if ref_aa == alt_aa:
                 effect, text = "synonymous", (
                     f"silent at codon {codon_index + 1} of {feature.name}")
@@ -256,13 +276,13 @@ def annotate_consequences(variant: Variant, record: Record) -> List[Consequence]
             )
         else:
             codon_index = index // 3
-            if size % 3:
+            if indel % 3:
                 out.append(
                     Consequence(
                         feature.name, feature.type, "frameshift",
                         codon=codon_index + 1,
                         description=(f"FRAMESHIFT at codon {codon_index + 1} "
-                                     f"of {feature.name} ({size} bp "
+                                     f"of {feature.name} ({indel} bp "
                                      f"{'deletion' if variant.kind == DELETION else 'insertion'})"),
                     )
                 )
@@ -274,7 +294,7 @@ def annotate_consequences(variant: Variant, record: Record) -> List[Consequence]
                         feature.name, feature.type,
                         f"inframe_{'deletion' if variant.kind == DELETION else 'insertion'}",
                         codon=codon_index + 1,
-                        description=(f"{kind} of {size // 3} residue(s) at codon "
+                        description=(f"{kind} of {indel // 3} residue(s) at codon "
                                      f"{codon_index + 1} of {feature.name}"),
                     )
                 )

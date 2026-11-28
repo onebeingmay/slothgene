@@ -118,7 +118,15 @@ class Entry:
 
     @property
     def checksum(self) -> str:
-        return checksum(self.dna or self.protein or "")
+        if self.dna:
+            return checksum(self.dna)
+        if not self.protein:
+            return checksum("")
+        # Reverse-complementing amino acids is meaningless, and hashing them
+        # in the same namespace as DNA lets a short peptide of A/C/G/T letters
+        # collide with a real oligo.
+        return hashlib.sha256(
+            f"aa:{self.protein.upper()}".encode()).hexdigest()[:32]
 
 
 class FeatureDB:
@@ -133,6 +141,9 @@ class FeatureDB:
         # because every statement goes through `self._lock`.
         self.conn = sqlite3.connect(str(self.path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
+        # SQLite ignores ON DELETE CASCADE unless this is set per connection,
+        # and the schema leans on it to clean up aliases and sightings.
+        self.conn.execute("PRAGMA foreign_keys = ON")
         self._lock = threading.RLock()
         with self._lock:
             self.conn.executescript(SCHEMA)
@@ -156,7 +167,7 @@ class FeatureDB:
 
     def add(
         self, entry: Entry, *, source: str = "", source_hash: str = "",
-        observed: str = "",
+        observed: str = "", commit: bool = True,
     ) -> int:
         """Insert an entry, or record another sighting of one already held."""
         cur = self._execute(
@@ -183,12 +194,15 @@ class FeatureDB:
                    (feature_id,source,source_hash,observed) VALUES (?,?,?,?)""",
                 (feature_id, source, source_hash, observed or entry.name),
             )
+        if commit:
+            with self._lock:
+                self.conn.commit()
         return feature_id
 
     def add_many(self, entries: Iterable[Entry], **kw) -> int:
         count = 0
         for entry in entries:
-            self.add(entry, **kw)
+            self.add(entry, commit=False, **kw)
             count += 1
         with self._lock:
             self.conn.commit()
@@ -284,7 +298,7 @@ class FeatureDB:
         ).fetchall()
         for row in rows:
             group = self._execute(
-                """SELECT f.id, f.name, COUNT(o.id) AS votes
+                """SELECT f.id, f.name, f.ftype, f.protein, COUNT(o.id) AS votes
                    FROM feature f LEFT JOIN observation o ON o.feature_id = f.id
                    WHERE f.checksum=? AND f.enabled=1
                    GROUP BY f.id""",
@@ -302,9 +316,14 @@ class FeatureDB:
                     if other != name and other.lower() in bare
                 )
 
+            # The same region is routinely annotated twice, as a `gene` with
+            # the short locus name and as a `CDS` carrying the protein.  Losing
+            # the CDS would throw away the protein that tier 2 matches on, so
+            # it wins however the names compare.
             group = sorted(
                 group,
-                key=lambda r: (specificity(r["name"]), r["votes"], -len(r["name"])),
+                key=lambda r: (bool(r["protein"]), r["ftype"] == "CDS",
+                               specificity(r["name"]), r["votes"], -len(r["name"])),
                 reverse=True,
             )
             winner, *losers = group
@@ -312,6 +331,10 @@ class FeatureDB:
                 self._execute(
                     "INSERT OR IGNORE INTO alias (feature_id,name,votes) VALUES (?,?,?)",
                     (winner["id"], loser["name"], loser["votes"]),
+                )
+                self._execute(
+                    "UPDATE OR IGNORE alias SET feature_id=? WHERE feature_id=?",
+                    (winner["id"], loser["id"]),
                 )
                 self._execute(
                     "UPDATE observation SET feature_id=? WHERE feature_id=?",

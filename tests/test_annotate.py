@@ -11,7 +11,7 @@ from slothgene.annotate.matcher import (TIER_DNA, TIER_PROTEIN, annotate,
                                         match_dna, match_protein, resolve)
 from slothgene.io import registry
 from slothgene.seq.coords import reverse_complement
-from .conftest import PROJECT, REFERENCE
+from .conftest import PROJECT, REFERENCE, require_private
 
 OTHER_PLASMIDS = sorted(glob.glob(str(PROJECT / "*.dna")))
 
@@ -19,6 +19,7 @@ OTHER_PLASMIDS = sorted(glob.glob(str(PROJECT / "*.dna")))
 @pytest.fixture(scope="module")
 def harvested(tmp_path_factory):
     """A library built from five plasmids that are NOT the one under test."""
+    require_private()
     db = FeatureDB(tmp_path_factory.mktemp("db") / "features.sqlite")
     harvest_paths(db, OTHER_PLASMIDS)
     db.consolidate()
@@ -53,6 +54,7 @@ def test_harvest_collapses_tandem_repeats(plasmid):
 
 def test_reimporting_a_file_is_idempotent(tmp_path):
     db = FeatureDB(tmp_path / "f.sqlite")
+    require_private()
     first = harvest_paths(db, [REFERENCE])[0]
     before = db.stats()["total"]
     second = harvest_paths(db, [REFERENCE])[0]
@@ -63,6 +65,7 @@ def test_reimporting_a_file_is_idempotent(tmp_path):
 
 def test_forget_source_undoes_a_harvest(tmp_path):
     db = FeatureDB(tmp_path / "g.sqlite")
+    require_private()
     harvest_paths(db, [REFERENCE])
     assert db.stats()["total"] > 0
     db.forget_source(str(REFERENCE))

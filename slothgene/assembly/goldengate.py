@@ -98,8 +98,21 @@ class GoldenGateResult:
                 f"{len(self.warnings)} warning(s)>")
 
 
-def _has_site(sequence: str, enzyme: Enzyme) -> List[int]:
-    return [s.site_start + 1 for s in find_sites(enzyme, sequence, circular=False)]
+def _has_site(sequence: str, enzyme: Enzyme, circular: bool = False) -> List[int]:
+    return [s.site_start + 1 for s in find_sites(enzyme, sequence, circular=circular)]
+
+
+def _carries_site(sequence: str, enzyme: Enzyme) -> bool:
+    """Whether the recognition site is present at all.
+
+    Not the same question as "where does it cut": a site near the end of a
+    linear fragment reaches past it, so no cut is reported even though the
+    enzyme still binds and the piece is still waste.
+    """
+    from ..enzymes.enzyme import iupac_regex
+
+    return bool(iupac_regex(enzyme.site).search(sequence)
+                or iupac_regex(reverse_complement(enzyme.site)).search(sequence))
 
 
 def golden_gate(
@@ -128,12 +141,21 @@ def golden_gate(
                 if keep_uncut:
                     fragments.append(Part.from_record(record, origin=enz.name))
                 continue
-            # The backbone piece of a destination vector is the one that keeps
-            # the selection marker; every released piece is offered.
-            for index, piece in enumerate(pieces):
+            # A piece that still carries the site is the stuffer of a
+            # destination vector or the cap off a tailed PCR product: it gets
+            # recut rather than assembled.  Counting its ends would make every
+            # designed overhang look as though two junctions competed for it.
+            usable = [p for p in pieces if not _carries_site(p.seq.watson, enz)]
+            if not usable:
+                warnings.append(
+                    f"every piece of {name} still carries a {enz.name} site; "
+                    f"the sites point the wrong way to release anything"
+                )
+                usable = pieces
+            for index, piece in enumerate(usable):
                 fragments.append(
                     Part(
-                        name=f"{name}#{index + 1}" if len(pieces) > 1 else name,
+                        name=f"{name}#{index + 1}" if len(usable) > 1 else name,
                         seq=piece.seq, features=piece.features, origin=enz.name,
                     )
                 )
@@ -141,7 +163,8 @@ def golden_gate(
             fragments.append(item)
 
         sequence = record.sequence if record is not None else item.seq.watson
-        sites = _has_site(sequence, enz)
+        sites = _has_site(
+            sequence, enz, circular=bool(record is not None and record.circular))
         if record is not None and len(sites) > 2:
             internal[name] = sites
             warnings.append(
@@ -154,7 +177,21 @@ def golden_gate(
         for end in (fragment.left, fragment.right):
             if not end.is_blunt:
                 overhang_list.append(end.bases)
+    # One junction legitimately contributes the same overhang twice, once from
+    # each part it joins.  A third copy means two junctions compete for it and
+    # the parts can assemble in more than one order.
+    contested = sorted(
+        bases for bases in set(overhang_list) if overhang_list.count(bases) > 2)
+    for bases in contested:
+        warnings.append(
+            f"the overhang {bases} appears at "
+            f"{overhang_list.count(bases)} fragment ends; those parts can "
+            f"join in more than one order"
+        )
     report = check_overhangs(sorted(set(overhang_list)))
+    # The report is built from the distinct overhangs, so it cannot see one
+    # that two junctions compete for; say so here or `clean` would lie.
+    report.duplicates = contested
     warnings.extend(report.problems())
 
     ligation: LigationResult = ligate(
@@ -165,7 +202,10 @@ def golden_gate(
     # Only a product with no surviving site escapes re-cutting.
     surviving: List[Product] = []
     for product in ligation.products:
-        remaining = _has_site(product.seq.watson + product.seq.watson[:10], enz)
+        # Search the circle itself: a site spanning the origin cuts further
+        # out than any fixed amount of padding, and padding a linear search
+        # drops exactly those sites.
+        remaining = _has_site(product.seq.watson, enz, circular=True)
         if remaining:
             warnings.append(
                 f"a {len(product)} bp product still carries {len(remaining)} "

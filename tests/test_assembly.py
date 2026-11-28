@@ -229,9 +229,364 @@ def test_golden_gate_flags_internal_sites(plasmid):
 
 
 def test_golden_gate_discards_products_that_keep_a_site(plasmid):
-    """A product still carrying a site would be recut, so it cannot accumulate."""
+    """A product still carrying a site would be recut, so it cannot accumulate.
+
+    Pieces that keep a site are now dropped as waste before ligation, so a
+    plasmid full of internal sites fails to close rather than producing a
+    product that is then rejected.
+    """
     result = golden_gate([plasmid], "BsaI")
-    assert any("recut" in w for w in result.warnings)
+    assert not result.clean
+    assert any(("recut" in w or "cannot close" in w) for w in result.warnings)
     for product in result.circular:
         from slothgene.enzymes.enzyme import find_sites, get
         assert not find_sites(get("BsaI"), product.seq.watson, circular=True)
+
+
+
+def test_a_standard_golden_gate_reaction_warns_about_nothing():
+    """One vector plus one tailed insert is unambiguous, and must read as such.
+
+    Cutting a destination vector releases a stuffer that carries the sites and
+    the very same sticky ends; counting those waste ends makes every designed
+    overhang look as though two junctions competed for it.
+    """
+    import random
+
+    from slothgene.enzymes.enzyme import get
+    from slothgene.seq.coords import reverse_complement
+    from slothgene.seq.record import Record
+
+    random.seed(5)
+    junk = lambda n: "".join(random.choice("ACGT") for _ in range(n))
+    site = get("BsaI").site
+    left, right = "AATG", "GCTT"
+
+    # The stuffer carries both sites, pointing outward, so cutting leaves the
+    # backbone with the designed overhangs -- a destination vector.
+    vector = Record.from_string(
+        junk(600) + left + "A" + reverse_complement(site) + junk(200)
+        + site + "A" + right + junk(300),
+        name="vector", circular=True)
+    # A PCR product with Type IIS tails: the caps carry the sites.
+    insert = Record.from_string(
+        junk(12) + site + "A" + left + junk(400) + right + "A"
+        + reverse_complement(site) + junk(12),
+        name="insert")
+
+    result = golden_gate([vector, insert], "BsaI")
+    assert [p.name for p in result.fragments] == ["vector", "insert"]
+    assert len(result.circular) == 1
+    assert result.warnings == []
+
+
+def test_gibson_tries_each_fragment_both_ways_round():
+    """A gBlock is as likely to arrive reverse-complemented as not.
+
+    Gibson joins by terminal homology, which does not care which strand the
+    fragment was written on, so refusing to turn one over is our limitation
+    rather than the chemistry's.
+    """
+    import random
+
+    from slothgene.assembly.gibson import gibson
+    from slothgene.assembly.ligation import Part
+    from slothgene.seq.coords import reverse_complement
+    from slothgene.seq.dseq import Dseq
+
+    random.seed(4)
+    j = lambda n: "".join(random.choice("ACGT") for _ in range(n))
+    arms = [j(30) for _ in range(3)]
+    bodies = [j(600), j(500), j(400)]
+    pieces = [arms[i] + bodies[i] + arms[(i + 1) % 3] for i in range(3)]
+    part = lambda name, s: Part(name=name, seq=Dseq.from_string(s))
+
+    forward = gibson([part(f"p{i}", s) for i, s in enumerate(pieces)])
+    flipped = gibson([part("p0", pieces[0]),
+                      part("p1", reverse_complement(pieces[1])),
+                      part("p2", pieces[2])])
+
+    assert [len(p) for p in forward.products] == [len(p) for p in flipped.products]
+    assert flipped.products, "a fragment written backwards still assembles"
+    assert dict(flipped.products[0].parts)["p1"] == -1
+    assert not flipped.warnings
+
+
+@pytest.mark.parametrize("enzyme,site", [
+    ("EcoRI", "GAATTC"),        # 5' overhang
+    ("PstI", "CTGCAG"),         # 3' overhang
+    ("SmaI", "CCCGGG"),         # blunt
+    ("BsaI", "GGTCTC"),         # Type IIS, cuts outside its site
+])
+def test_turning_a_sticky_fragment_over_keeps_its_annotation_in_place(
+        enzyme, site):
+    """Flipping makes Crick the new Watson, and on a sticky end the strands
+    are staggered.
+
+    Mapped as though they lined up, every feature slides by the width of the
+    overhang -- four bases on most of these, which in a CDS is a frameshift.
+    Flipping twice hides it, because the same error is made both ways.
+    """
+    import random
+
+    from slothgene.assembly.ligation import Part
+    from slothgene.enzymes.digest import digest
+    from slothgene.seq.feature import Feature
+    from slothgene.seq.record import Record
+
+    random.seed(3)
+    j = lambda n: "".join(random.choice("ACGT") for _ in range(n))
+    sequence = j(200) + site + j(300) + site + j(200)
+    record = Record.from_string(sequence, name="p", circular=True)
+    record.features.append(
+        Feature.from_span("CDS1", 230, 290, len(sequence), type="CDS"))
+
+    cut = digest(record, [enzyme])
+    carrying = next(f for f in cut.fragments
+                    if any(x.name == "CDS1" for x in f.features))
+    part = Part(name="f", seq=carrying.seq, features=list(carrying.features))
+    before = next(x for x in part.features if x.name == "CDS1")
+    coding = before.extract(part.seq.watson)
+
+    flipped = part.reverse_complement()
+    after = next(x for x in flipped.features if x.name == "CDS1")
+
+    assert after.strand == -before.strand
+    assert len(after) == len(before)
+    assert after.extract(flipped.seq.watson) == coding
+    # and the round trip, which is what made this invisible
+    again = next(x for x in flipped.reverse_complement().features
+                 if x.name == "CDS1")
+    assert again.span == before.span
+
+
+def test_rotating_keeps_a_joined_feature_joined():
+    """A feature drawn as several pieces is not the same as one long box.
+
+    Moving the outer span instead of each piece swallows the gaps, and the
+    per-piece colours SnapGene carries go with them.
+    """
+    from slothgene.seq.feature import Feature, Segment
+    from slothgene.seq.record import Record
+
+    sequence = "ACGT" * 250
+    record = Record.from_string(sequence, name="p", circular=True)
+    record.features.append(Feature(
+        name="spliced", type="CDS", strand=1,
+        segments=[Segment(100, 200, color="#993366"),
+                  Segment(400, 500, color="#cc99b2"),
+                  Segment(700, 800, color="#993366")],
+    ))
+    original = record.features[0]
+    assert original.is_multi_segment
+
+    # Offsets that do not push a piece past the origin, so the order of the
+    # pieces -- and therefore the reading -- is unchanged.
+    for offset in (1, 50, 99):
+        turned = record.rotated(offset)
+        moved = turned.features[0]
+        assert len(moved.segments) == 3, offset
+        assert len(moved) == 300, offset
+        assert [s.color for s in moved.segments] == [
+            s.color for s in original.segments], offset
+        assert turned.extract(moved) == record.extract(original), offset
+
+    # Further round, the pieces cross the origin.  Sorting them back into
+    # position order there puts whichever exon wrapped at the front, which
+    # reads as a different protein; the order they are read in is the one
+    # that has to survive.
+    for offset in (250, 500, 750):
+        turned = record.rotated(offset)
+        far = turned.features[0]
+        assert len(far) == 300, offset
+        # An exon that straddles the origin is held as two pieces, so the
+        # count can grow; the colours and the reading may not change.
+        assert {s.color for s in far.segments} == {
+            s.color for s in original.segments}, offset
+        assert turned.extract(far) == record.extract(original), offset
+
+
+def test_joined_features_survive_every_transform(plasmid):
+    """A feature SnapGene draws in several pieces has to stay several pieces.
+
+    Collapsing it to its outer span loses the per-piece colours, and on a
+    genuinely spliced feature it would swallow the gaps as well.
+    """
+    from slothgene.design.pcr import pcr
+    from slothgene.enzymes.digest import digest
+    from slothgene.seq.coords import reverse_complement
+
+    original = plasmid.find_feature("rtTA-Advanced")
+    shape = (len(original.segments), len(original),
+             sorted({s.color for s in original.segments}))
+    assert shape[0] > 1
+
+    def same(f):
+        return (len(f.segments), len(f),
+                sorted({s.color for s in f.segments})) == shape
+
+    cut = digest(plasmid, ["PacI"])             # one cut, nothing lost
+    carried = [x for frag in cut.fragments for x in frag.features
+               if x.name == "rtTA-Advanced"]
+    assert carried and same(carried[0])
+
+    start, end = original.span
+    product = pcr(plasmid, plasmid.sequence[start - 60:start - 38],
+                  reverse_complement(plasmid.sequence[end + 38:end + 60]))
+    amplified = next(x for x in product.products[0].features
+                     if x.name == "rtTA-Advanced")
+    assert same(amplified)
+
+    flipped = plasmid.reverse_complement()
+    turned = flipped.find_feature("rtTA-Advanced")
+    assert len(turned.segments) == shape[0] and len(turned) == shape[1]
+    assert flipped.extract(turned) == plasmid.extract(original)
+
+
+def test_a_spliced_feature_rotates_there_and_back():
+    """Rotating a plasmid twice has to leave its annotation where it was.
+
+    A joined feature that crosses the origin is both joined and wrapping,
+    and one flag cannot say both: read as merely wrapping, the next move
+    collapses every exon into one span over the gaps.
+    """
+    from slothgene.seq.feature import Feature, Segment
+    from slothgene.seq.record import Record
+
+    record = Record.from_string("ACGT" * 250, name="p", circular=True)
+    record.features.append(Feature(
+        name="spliced", type="CDS", strand=1,
+        segments=[Segment(100, 200, color="#993366"),
+                  Segment(400, 500, color="#cc99b2"),
+                  Segment(700, 800, color="#993366")]))
+    original = record.features[0]
+    assert original.joined and original.is_multi_segment
+
+    for offset in (250, 500, 750, 999):
+        there = record.rotated(offset)
+        assert there.features[0].is_multi_segment, offset
+        assert there.extract(there.features[0]) == record.extract(original)
+
+        back = there.rotated(-offset).features[0]
+        assert [s.as_tuple() for s in back.segments] == [
+            s.as_tuple() for s in original.segments], offset
+        assert [s.color for s in back.segments] == [
+            s.color for s in original.segments], offset
+
+
+def test_ligate_keeps_the_pieces_of_a_feature_on_a_later_part():
+    """The first part's features are shifted; the rest are placed, and both
+    paths used to flatten anything drawn in pieces."""
+    from slothgene.assembly.ligation import Part, ligate
+    from slothgene.seq.dseq import Dseq
+    from slothgene.seq.feature import Feature, Segment
+
+    first = Part(name="one", seq=Dseq.from_string("AAAA" * 50))
+    second = Part(name="two", seq=Dseq.from_string("CCCC" * 50), features=[
+        Feature(name="spliced", type="CDS", strand=1,
+                segments=[Segment(10, 40, color="#1"),
+                          Segment(80, 120, color="#2")])])
+
+    product = next(p for p in ligate([first, second]).circular
+                   if len(p.parts) == 2)
+    moved = next(f for f in product.features if f.name == "spliced")
+    assert len(moved.segments) == 2 and moved.is_multi_segment
+    assert len(moved) == 70
+    assert [s.color for s in moved.segments] == ["#1", "#2"]
+    # 200 bases of the first part, then the feature's own offsets.
+    assert [s.as_tuple() for s in moved.segments] == [(210, 240), (280, 320)]
+
+
+@pytest.mark.parametrize("offset", [0, 250, 500, 750])
+def test_a_spliced_feature_that_crosses_the_origin_survives_a_cut(offset):
+    """Its pieces then come from two turns of the circle.
+
+    Clipped against the extraction window as they stand, the coordinates
+    being compared are a lap apart, and half the feature disappears without
+    even being marked truncated.
+    """
+    import random
+
+    from slothgene.design.pcr import pcr
+    from slothgene.enzymes.digest import digest
+    from slothgene.seq.coords import reverse_complement
+    from slothgene.seq.feature import Feature, Segment
+    from slothgene.seq.record import Record
+
+    random.seed(5)
+    j = lambda n: "".join(random.choice("ACGT") for _ in range(n))
+    sequence = j(300) + "GAATTC" + j(694)
+    record = Record.from_string(sequence, name="p", circular=True)
+    record.features.append(Feature(
+        name="spliced", type="CDS", strand=1, joined=True,
+        segments=[Segment(600, 700, color="#1"), Segment(800, 900, color="#2")]))
+    coding = record.extract(record.features[0])
+    assert len(coding) == 200
+
+    turned = record.rotated(offset)
+    moved = turned.features[0]
+    assert turned.extract(moved) == coding
+
+    carried = [
+        (f, frag) for frag in digest(turned, ["EcoRI"]).fragments
+        for f in frag.features if f.name == "spliced"
+    ]
+    assert carried, offset
+    whole = [(f, frag) for f, frag in carried if len(f) == 200]
+    assert whole, f"both exons must land together at offset {offset}"
+    f, frag = whole[0]
+    assert len(f.segments) == 2 and f.is_multi_segment
+    assert f.extract(frag.seq.watson) == coding
+
+    # and the same through a PCR across the whole thing
+    start = moved.segments[0].start
+    forward = turned.sequence[(start - 40) % len(turned):][:22]
+    reverse = reverse_complement(
+        turned.sequence[(moved.segments[-1].end + 18) % len(turned):][:22])
+    product = pcr(turned, forward, reverse, max_product=len(turned))
+    amplified = [f for p in product.products for f in p.features
+                 if f.name == "spliced" and len(f) == 200]
+    if amplified:
+        held = next(p for p in product.products
+                    if any(f.name == "spliced" and len(f) == 200
+                           for f in p.features))
+        assert amplified[0].extract(held.sequence) == coding
+
+
+def test_a_feature_running_into_the_closing_homology_wraps_the_origin():
+    """The closing arm is trimmed off the end, but those bases are not gone.
+
+    They are the bases the circle starts with -- that is what made it close.
+    A CDS annotated over the arm therefore continues at the origin, and
+    cutting it short there loses real coding sequence from the product.
+    """
+    import random
+
+    from slothgene.assembly.ligation import Part
+    from slothgene.seq.dseq import Dseq
+    from slothgene.seq.feature import Feature
+
+    random.seed(4)
+    j = lambda n: "".join(random.choice("ACGT") for _ in range(n))
+    arm = j(25)
+    first = arm + j(400)
+    second = first[-25:] + j(300)
+    last = second[-25:] + j(260) + arm          # closes back onto the first
+
+    parts = [Part(name=name, seq=Dseq.from_string(seq))
+             for name, seq in (("a", first), ("b", second), ("c", last))]
+    # 60 bp, the last 25 of which are the closing arm
+    parts[2].features.append(Feature.from_span(
+        "tail CDS", len(last) - 60, len(last), len(last),
+        type="CDS", strand=1, qualifiers={"codon_start": "1"}))
+
+    product, = gibson(parts).products
+    assert product.circular
+    carried = [f for f in product.features if f.name == "tail CDS"]
+    assert len(carried) == 1, "the arm belongs to two parts, the feature to one"
+    moved, = carried
+    assert len(moved) == 60 and moved.wraps
+    assert [s.as_tuple() for s in moved.segments] \
+        == [(len(product) - 35, len(product)), (0, 25)]
+    assert "slothgene_truncated" not in moved.qualifiers
+    assert product.as_record("p").extract(moved) == last[-60:]

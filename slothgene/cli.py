@@ -125,7 +125,7 @@ def main(argv=None) -> int:
         from pathlib import Path as _Path
 
         from .align.circular import align_circular
-        from .align.reads import align_read, coverage
+        from .align.reads import align_read, coverage, variants_from_reads
         from .align.variants import call_variants, summarise
         from .io import ab1
         from .io.fasta import read_reads
@@ -163,6 +163,17 @@ def main(argv=None) -> int:
             print(f"  {len(traces)} read(s): {report.placed} placed, "
                   f"mean depth {report.mean_depth:.1f}x, "
                   f"{report.uncovered_bp:,} bp uncovered")
+            called = variants_from_reads(alignments, rec)
+            if called:
+                print(f"    {len(called)} difference(s) from the reference:")
+                for variant in called[:10]:
+                    effects = ", ".join(
+                        c.description for c in variant.consequences[:2])
+                    mark = " (likely artefact)" if variant.likely_artifact else ""
+                    print(f"      {variant.label}{mark}"
+                          f"{'  ' + effects if effects else ''}")
+            else:
+                print("    no difference from the reference in the covered part")
             for gap in report.gaps[:6]:
                 where = ", ".join(gap.features[:4]) or "no annotated feature"
                 print(f"    gap {gap.start:,}-{gap.end:,} ({gap.length:,} bp): {where}")
@@ -214,6 +225,12 @@ def main(argv=None) -> int:
                 print(f"      {junction.upstream} | {junction.downstream} "
                       f"{junction.end.kind}{junction.end.bases} "
                       f"{junction.seal.value}{sites}")
+            # Gibson has no junctions to list, only the homology each seam
+            # rests on -- which is the thing worth checking before ordering.
+            for overlap in product.overlaps:
+                print(f"      {overlap.upstream} | {overlap.downstream} "
+                      f"{overlap.length} bp shared"
+                      + (f", Tm {overlap.tm:.0f}\u00b0C" if overlap.tm else ""))
         for risk in risks:
             print(f"  risk: {risk.detail}")
         for warning in warnings:

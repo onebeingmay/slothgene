@@ -69,7 +69,9 @@ def read(path: str | Path, trim: bool = False) -> Read:
     can mask rather than discard.
     """
     path = Path(path)
-    sr = next(SeqIO.parse(str(path), "abi"))
+    sr = next(SeqIO.parse(str(path), "abi"), None)
+    if sr is None:
+        raise ValueError(f"{path} holds no trace record")
     sequence = str(sr.seq).upper()
     quality = list(sr.letter_annotations.get("phred_quality", []))
     window = mott_trim(quality) if quality else (0, len(sequence))
@@ -111,7 +113,9 @@ def traces(path: str | Path) -> Optional[Dict[str, List[int]]]:
 
     Returns ``None`` when the file carries no trace data.
     """
-    sr = next(SeqIO.parse(str(Path(path)), "abi"))
+    sr = next(SeqIO.parse(str(Path(path)), "abi"), None)
+    if sr is None:
+        raise ValueError(f"{path} holds no trace record")
     raw = sr.annotations.get("abif_raw", {})
     if not isinstance(raw, dict):
         return None

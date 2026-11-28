@@ -7,7 +7,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from . import coords
 from .dseq import Dseq
-from .feature import Feature, sort_features
+from .feature import Feature, Segment, sort_features
 
 
 @dataclass
@@ -83,9 +83,12 @@ class Record:
         return sorted(hits, key=lambda f: -len(f))
 
     def features_overlapping(self, start: int, end: int) -> List[Feature]:
+        # Against the segments rather than the outer span: the span of a
+        # spliced CDS also covers its introns, which it does not.
         return [
             f for f in self.features
-            if coords.overlaps(f.span, (start, end), len(self))
+            if any(coords.overlaps((s.start, s.end), (start, end), len(self))
+                   for s in f.segments)
         ]
 
     def find_feature(self, name: str) -> Optional[Feature]:
@@ -130,11 +133,26 @@ class Record:
         n = len(self)
         flipped: List[Feature] = []
         for f in self.features:
+            if f.is_multi_segment:
+                # Each piece turns over on its own; mapping the outer span
+                # would swallow the gaps between them.
+                pieces = [Segment(n - seg.end, n - seg.start, color=seg.color,
+                                  translated=seg.translated, name=seg.name)
+                          for seg in reversed(f.segments)]
+                flipped.append(Feature(
+                    name=f.name, type=f.type, segments=pieces,
+                    strand=-f.strand, qualifiers=dict(f.qualifiers),
+                    joined=f.joined,
+                    detection=f.detection, source=f.source,
+                    identity=f.identity,
+                ))
+                continue
             start, end = f.span
             new_start = coords.normalize(n - end, n)
-            new_end = coords.normalize(n - start, n)
-            if not self.circular and new_end == 0:
-                new_end = n
+            # A feature covering the whole circle flips to the whole circle;
+            # one that began on the origin now ends there, which is n, not 0.
+            new_end = (new_start + n if len(f) >= n
+                       else coords.normalize(n - start, n) or n)
             nf = Feature.from_span(
                 f.name, new_start, new_end, n,
                 type=f.type, strand=-f.strand,

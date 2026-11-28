@@ -2,8 +2,9 @@
 
 The project was developed against unpublished constructs and their sequencing,
 which are not distributed. Those paths live in ``tests/local_data.py``; when
-that file is absent every test outside ``test_public.py`` skips, and the
-public module keeps coverage on the two Addgene plasmids in ``examples/``.
+that file is absent, the tests that reach for them skip and the rest -- the
+synthetic unit tests and the two Addgene plasmids in ``examples/`` -- still
+run, so a fresh clone gets a real suite rather than a wall of skips.
 """
 
 import pathlib
@@ -34,37 +35,36 @@ ALL_DNA = (
 )
 
 
+def require_private():
+    """Skip the calling test unless the unpublished development data is here."""
+    if not HAVE_PRIVATE:
+        pytest.skip("needs local development data; see tests/test_public.py")
+
+
 def design(index: int):
     """The design a sequencing run was compared against."""
+    require_private()
     return PROJECT / f"{RUNS[index]['design']}.dna"
 
 
 def clones(index: int):
     """Assembly FASTAs for one sequencing run, in file order."""
+    require_private()
     folder = PROJECT / RUNS[index]["folder"]
     return sorted(folder.glob("*fasta-files/*.fasta"))
 
 
 def traces(index: int, clone: int = 1):
     """Trace files for one clone of a sequencing run."""
+    require_private()
     folder = PROJECT / RUNS[index]["folder"]
     return sorted(folder.glob(f"*ab1-files/*_{clone}_*.ab1"))
 
 
 def genbanks(index: int):
+    require_private()
     folder = PROJECT / RUNS[index]["folder"]
     return sorted(folder.glob("*genbank-files/*.gbk"))
-
-
-def pytest_collection_modifyitems(config, items):
-    """Skip the development-data tests when those files are not present."""
-    if HAVE_PRIVATE:
-        return
-    skip = pytest.mark.skip(
-        reason="needs local development data; see tests/test_public.py")
-    for item in items:
-        if "test_public" not in item.nodeid:
-            item.add_marker(skip)
 
 
 @pytest.fixture(scope="session")
@@ -78,6 +78,7 @@ def plasmid():
 
 @pytest.fixture(scope="session")
 def all_plasmids():
+    require_private()
     from slothgene.io import registry
     return [registry.read(p) for p in ALL_DNA]
 
