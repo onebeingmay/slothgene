@@ -15,3 +15,8 @@ example_input/
 # The feature database is built on each machine, never committed.
 *.sqlite
 /tests/local_data.py
+
+# Review dumps and editor/tool configuration, local to one machine.
+repo_dump*.txt
+frontend_and_tests*.txt
+.claude/
