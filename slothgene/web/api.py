@@ -275,6 +275,8 @@ def run_digest(request: Request, body: DigestRequest):
         "sites": [
             {"enzyme": s.enzyme.name, "position": s.site_start + 1,
              "strand": s.site_strand, "cut": s.watson_cut % n + 1,
+             # The other strand breaks somewhere else, which is the overhang.
+             "crick": s.crick_cut % n + 1,
              "overhang_type": s.overhang_type,
              "overhang": s.overhang(doc.record.sequence)}
             for s in result.sites
@@ -306,15 +308,22 @@ def get_cutters(
 ):
     """Enzymes grouped by how often they cut -- the usual planning question."""
     doc = _workspace(request).get(doc_id)
+    n = len(doc.record)
     reports = queries.site_map(doc.record)
     grouped: dict = {}
     for report in reports.values():
         if report.n > max_sites:
             continue
+        ordered = sorted(report.sites, key=lambda s: s.watson_cut)
         grouped.setdefault(report.n, []).append({
             "enzyme": report.enzyme.name,
             "site": report.enzyme.site,
             "positions": report.positions,
+            # Where each strand is actually severed, which is what a map
+            # draws.  A Type IIS enzyme cuts well away from the site it reads,
+            # and the two strands break in different places.
+            "cuts": [s.watson_cut % n + 1 for s in ordered],
+            "cricks": [s.crick_cut % n + 1 for s in ordered],
             "overhang": report.enzyme.overhang_type,
             "blocked": len(report.blocked),
         })

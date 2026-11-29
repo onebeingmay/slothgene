@@ -1795,3 +1795,107 @@ def test_saving_twice_in_one_second_does_not_reopen_the_older_file(tmp_path):
         held = client.get(f"/api/doc/{again}/features").json()
 
     assert sorted(p["name"] for p in held["primers"]) == ["p1", "p2"]
+
+
+def test_a_fragment_runs_from_one_cut_up_to_the_base_before_the_next(tmp_path):
+    """What the map lets you pick between two cut sites has to be a fragment.
+
+    A cut is reported by the base it falls in front of, so the piece between
+    two of them ends one base short of the second.  Off by one here and
+    picking an AgeI-NheI piece off the map gives a sequence the digest it
+    was read from never produces.
+    """
+    import random
+
+    random.seed(17)
+    for _ in range(200):
+        plasmid = "".join(random.choice("ACGT") for _ in range(3000))
+        plasmid = (plasmid[:400] + "GCTAGC" + plasmid[406:1500]
+                   + "TCTAGA" + plasmid[1506:])
+        if plasmid.count("GCTAGC") == 1 and plasmid.count("TCTAGA") == 1:
+            break
+    _write(tmp_path / "v.gb", "v", plasmid, circular=True)
+
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        doc_id = client.post("/api/open", json={"path": "v.gb"}).json()["doc_id"]
+        cut = client.post("/api/digest", json={
+            "doc_id": doc_id, "enzymes": ["NheI", "XbaI"]}).json()
+
+    n = len(plasmid)
+    cuts = sorted(s["cut"] for s in cut["sites"])
+    assert len(cuts) == 2, cut["sites"]
+    spans = sorted((f["start"], f["end"]) for f in cut["fragments"])
+    # Each piece starts on a cut and stops one base before the next one round.
+    for i, here in enumerate(cuts):
+        following = cuts[(i + 1) % len(cuts)]
+        assert (here, (following - 2) % n + 1) in spans, (here, following, spans)
+    assert sum(f["length"] for f in cut["fragments"]) == n
+
+
+def test_the_cutter_list_reports_where_each_enzyme_actually_cuts(tmp_path):
+    """The map draws cuts, not recognition sites.
+
+    For most enzymes the two are a base or two apart and the difference
+    hides; a Type IIS enzyme reads one place and cuts another, so a site
+    position drawn as a cut lands somewhere the molecule is not severed.
+    """
+    import random
+    from urllib.parse import quote
+
+    random.seed(23)
+    for _ in range(200):
+        plasmid = "".join(random.choice("ACGT") for _ in range(2500))
+        # BsaI reads GGTCTC and cuts one base further on, then four beyond
+        plasmid = plasmid[:800] + "GGTCTC" + plasmid[806:]
+        if plasmid.count("GGTCTC") == 1 and plasmid.count("GAGACC") == 0:
+            break
+    _write(tmp_path / "v.gb", "v", plasmid, circular=True)
+
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        doc_id = client.post("/api/open", json={"path": "v.gb"}).json()["doc_id"]
+        quoted = quote(doc_id, safe="")
+        single = {e["enzyme"]: e for e in client.get(
+            f"/api/doc/{quoted}/cutters?max_sites=2").json()["by_count"]["1"]}
+        cut = client.post("/api/digest", json={
+            "doc_id": doc_id, "enzymes": ["BsaI"]}).json()
+
+    assert "BsaI" in single, sorted(single)
+    listed = single["BsaI"]
+    assert listed["positions"] == [801]                  # where it reads
+    assert listed["cuts"] == [s["cut"] for s in cut["sites"]]
+    # ...which is not the same base, and that is the whole point.
+    assert listed["cuts"] != listed["positions"]
+    # Every single cutter the list names gives exactly one cut position.
+    assert all(len(e["cuts"]) == 1 for e in single.values())
+
+
+def test_a_digest_reports_where_each_strand_breaks(tmp_path):
+    """The sequence view draws the step between the two breaks.
+
+    One position cannot show it: an overhang *is* the distance between where
+    the top strand is severed and where the bottom one is, and its sign is
+    what makes it 5' rather than 3'.
+    """
+    # NheI G^CTAGC (5', 4), SacI GAGCT^C (3', 4), HincII GTY^RAC (blunt)
+    plasmid = ("TTACGTTAGCTTGCAGTCAG" + "GCTAGC" + "ATCGGATTCCAAGTGCACTT"
+               + "GAGCTC" + "TTGACCAATGCTGTACAGGT" + "GTCGAC"
+               + "AACGTTCCAGGTTACGATCA")
+    _write(tmp_path / "v.gb", "v", plasmid, circular=True)
+
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        doc_id = client.post("/api/open", json={"path": "v.gb"}).json()["doc_id"]
+        sites = {s["enzyme"]: s for s in client.post("/api/digest", json={
+            "doc_id": doc_id, "enzymes": ["NheI", "SacI", "HincII"],
+        }).json()["sites"]}
+
+    assert set(sites) == {"NheI", "SacI", "HincII"}, sorted(sites)
+    for name, site in sites.items():
+        # A 5' overhang leaves the bottom strand cut further along, a 3' one
+        # the other way about, and that sign is the whole difference between
+        # them -- which is why one cut position cannot say what happened.
+        width = len(site["overhang"])
+        expected = {"5'": width, "3'": -width, "blunt": 0}[site["overhang_type"]]
+        assert site["crick"] - site["cut"] == expected, (name, site)
+    assert sites["NheI"]["overhang_type"] == "5'"
+    assert sites["SacI"]["overhang_type"] == "3'"
+    assert sites["HincII"]["overhang_type"] == "blunt"
