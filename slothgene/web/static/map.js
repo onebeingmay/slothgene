@@ -230,6 +230,24 @@ function niceStep(length) {
   return pow * 10;
 }
 
+/* Two clicks pick a stretch of the molecule: the first says where it starts. */
+const cutTitle = (c, isArmed) => `${c.enzyme} ${c.cut.toLocaleString()}`
+  + (isArmed
+    ? " — picked; click another cut site for the piece between them"
+    : " — click to start a piece here");
+
+/* By position, as picking is: two enzymes breaking the same bond are one
+   cut, whichever of their names you happened to click. */
+const isArmed = (opts, c) => Boolean(opts.armedCut)
+  && opts.armedCut.cut === c.cut;
+
+/* Once a cut is picked the others step back, so what stands out is the piece
+   being measured -- one end while you choose the other, both once the pair
+   is made.  Until then they are all equal: which of two isoschizomers cuts
+   where is exactly what you would be reading. */
+const isDimmed = (opts, c) => Boolean(opts.picked && opts.picked.length)
+  && !opts.picked.includes(c.cut);
+
 export function drawCircular(root, doc, features, cuts = [], opts = {}) {
   const W = opts.width || 620, H = opts.height || 620;
   const cx = W / 2, cy = H / 2;
@@ -240,6 +258,7 @@ export function drawCircular(root, doc, features, cuts = [], opts = {}) {
   root.innerHTML = "";
   const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H }, root);
   const ang = (bp) => (bp / L) * TAU;
+  const armed = (c) => isArmed(opts, c);
 
   el("circle", { cx, cy, r: R, class: "backbone" }, svg);
 
@@ -407,7 +426,16 @@ export function drawCircular(root, doc, features, cuts = [], opts = {}) {
     const a = ang(c.cut - 1);
     const [x1, y1] = [cx + (R - 5) * Math.sin(a), cy - (R - 5) * Math.cos(a)];
     const [x2, y2] = [cx + (R + 12) * Math.sin(a), cy - (R + 12) * Math.cos(a)];
-    el("line", { x1, y1, x2, y2, class: "cut" }, svg);
+    const tick = el("line", { x1, y1, x2, y2, class: "cut" }, svg);
+    if (isDimmed(opts, c)) tick.classList.add("faint");
+    if (armed(c)) tick.classList.add("armed");
+    if (opts.onCut) {
+      // A 1.3px line is not something anyone can hit; the click goes to a
+      // wide invisible one lying over it.
+      const hit = el("line", { x1, y1, x2, y2, class: "cut-hit" }, svg);
+      el("title", {}, hit).textContent = cutTitle(c, armed(c));
+      hit.addEventListener("click", () => opts.onCut(c));
+    }
     return { cut: c, angle: a, radius: R + 10 };
   });
 
@@ -443,7 +471,17 @@ export function drawCircular(root, doc, features, cuts = [], opts = {}) {
       const t = el("text", { x, y: y + 3, class: isCut ? "lbl cutlbl" : "lbl",
                              "text-anchor": side === "right" ? "end" : "start" }, svg);
       if (isCut) {
-        t.textContent = `${anchor.cut.enzyme} ${anchor.cut.cut.toLocaleString()}`;
+        // The name alone, as an enzyme is read on a map; the position is a
+        // number you look up, not one you scan a ring for.
+        t.textContent = anchor.cut.enzyme;
+        // The label is the target anyone actually aims at.
+        if (isDimmed(opts, anchor.cut)) t.classList.add("faint");
+        if (armed(anchor.cut)) t.classList.add("armed");
+        if (opts.onCut) {
+          t.classList.add("pick");
+          el("title", {}, t).textContent = cutTitle(anchor.cut, armed(anchor.cut));
+          t.addEventListener("click", () => opts.onCut(anchor.cut));
+        }
         return;
       }
       const tally = anchor.count > 1 ? ` \u00d7${anchor.count}` : "";
@@ -557,8 +595,17 @@ export function drawLinear(root, doc, features, cuts = [], opts = {}) {
     }
   }
   for (const c of cuts) {
-    el("line", { x1: X(c.cut - 1), y1: top - 14, x2: X(c.cut - 1), y2: H - 6,
-                 class: "cut" }, svg);
+    const x = X(c.cut - 1);
+    const tick = el("line", { x1: x, y1: top - 14, x2: x, y2: H - 6,
+                              class: "cut" }, svg);
+    if (isDimmed(opts, c)) tick.classList.add("faint");
+    if (isArmed(opts, c)) tick.classList.add("armed");
+    if (opts.onCut) {
+      const hit = el("line", { x1: x, y1: top - 16, x2: x, y2: H - 6,
+                               class: "cut-hit" }, svg);
+      el("title", {}, hit).textContent = cutTitle(c, isArmed(opts, c));
+      hit.addEventListener("click", () => opts.onCut(c));
+    }
   }
   return svg;
 }

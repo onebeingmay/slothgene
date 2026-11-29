@@ -60,10 +60,12 @@ const TYPE_COLOR = {
 };
 
 export class SequenceView {
-  constructor(host, { onSelect, onReadClick, onAddPrimer, onContextMenu, onCopy } = {}) {
+  constructor(host, { onSelect, onReadClick, onAddPrimer, onContextMenu, onCopy,
+                      onCutPick } = {}) {
     this.host = host;
     this.onSelect = onSelect || (() => {});
     this.onReadClick = onReadClick || (() => {});
+    this.onCutPick = onCutPick || (() => {});
     this.onAddPrimer = onAddPrimer || (() => {});
     this.onContextMenu = onContextMenu || (() => {});
     this.onCopy = onCopy || (() => {});
@@ -77,6 +79,10 @@ export class SequenceView {
     this.sequence = "";
     this.features = [];
     this.cuts = [];
+    //: Position of the cut a stretch is being measured from, 1-based.
+    this.armedCut = null;
+    //: Every cut that stays at full strength: one while picking, two after.
+    this.pickedCuts = [];
     this.primers = [];              // located oligos, drawn as arrows
     this.primerLanes = 0;
     this.reads = [];                // ReadTrack payloads from /api/reads
@@ -218,6 +224,11 @@ export class SequenceView {
     });
 
     this.rows.addEventListener("click", (e) => {
+      const mark = e.target.closest("[data-cut]");
+      if (mark) {
+        this.onCutPick(Number(mark.dataset.cut));
+        return;
+      }
       const arrow = e.target.closest("[data-primer]");
       if (arrow) {
         /* Clicking a primer selects what it anneals to, so the stats line
@@ -361,6 +372,12 @@ export class SequenceView {
 
   setCuts(cuts) {
     this.cuts = cuts || [];
+    this._paint();
+  }
+
+  setPicked(armed, picked) {
+    this.armedCut = armed || null;
+    this.pickedCuts = picked || [];
     this._paint();
   }
 
@@ -624,12 +641,19 @@ export class SequenceView {
     const last = Math.min(total, this._rowAt(
       this.scroll.scrollTop + this.scroll.clientHeight) + 3);
 
+    /* Enzymes sharing a cut share a label: isoschizomers land on the same
+       bond, and two names stacked on each other read as neither. */
     const cutAt = new Map();
     for (const c of this.cuts) {
       const key = c.cut - 1;
       if (!cutAt.has(key)) cutAt.set(key, []);
       cutAt.get(key).push(c.enzyme);
     }
+    /* Everything steps back around the piece being measured, and only then:
+       until a cut is picked, how each of them cuts is the thing being read,
+       and two isoschizomers four bases apart say it best side by side. */
+    const dimmed = (cut) =>
+      this.pickedCuts.length > 0 && !this.pickedCuts.includes(cut);
 
     const chunks = [];
     for (let row = first; row < last; row++) {
@@ -638,15 +662,45 @@ export class SequenceView {
       const top = this._tops[row];
       const height = this._tops[row + 1] - top;
 
-      let top_ = "", bottom = "", ticks = "";
+      let top_ = "", bottom = "";
       for (let i = from; i < to; i++) {
         const base = this.sequence[i];
         top_ += `<span data-i="${i}">${base}</span>`;
         bottom += `<span data-i="${i}">${complement(base)}</span>`;
-        const marks = cutAt.get(i);
-        ticks += marks
-          ? `<span class="cutmark" title="${esc(marks.join(", "))}">▼</span>`
-          : `<span> </span>`;
+      }
+
+      /* A cut falls between two bases, not on one, so its name is centred on
+         the bond rather than over a letter. */
+      const column = (cell) => `calc(${cell - from} * var(--sv-ch))`;
+      let ticks = "";
+      for (const [cell, names] of cutAt) {
+        if (cell < from || cell >= to) continue;
+        const picked = this.armedCut === cell + 1;
+        ticks += `<span class="cutmark${picked ? " armed" : ""}${
+            dimmed(cell + 1) ? " faint" : ""}"
+          style="left:${column(cell)}" data-cut="${cell + 1}"
+          title="${esc(names.join(", "))} cuts at ${cell + 1} \u2014 ${
+            picked ? "picked; click another cut site"
+                   : "click to start a piece here"}">${
+          esc(names.join("\u00b7"))}</span>`;
+      }
+
+      /* The two strands break in different places, and the stagger between
+         them is the overhang: drawn as the step it is, between the rows. */
+      let breaks = "";
+      for (const c of this.cuts) {
+        const w = c.cut - 1;
+        const k = (c.crick === undefined ? c.cut : c.crick) - 1;
+        const here = (x) => x >= from && x <= to;
+        if (!here(w) && !here(k)) continue;
+        const dim = dimmed(c.cut) ? " faint" : "";
+        if (here(w)) breaks += `<i class="sv-cut top${dim}" style="left:${column(w)}"></i>`;
+        if (here(k)) breaks += `<i class="sv-cut bot${dim}" style="left:${column(k)}"></i>`;
+        if (here(w) && here(k) && w !== k) {
+          const [a, b] = w < k ? [w, k] : [k, w];
+          breaks += `<i class="sv-cut link${dim}" style="left:${column(a)};width:calc(${
+            b - a} * var(--sv-ch))"></i>`;
+        }
       }
 
       const spans = this._featureSpans(from, to);
@@ -745,8 +799,11 @@ export class SequenceView {
         <div class="sv-body">
           <div class="sv-ticks">${ticks}</div>
           <div class="sv-primers" style="height:${primerHeight}px">${arrows}</div>
-          <div class="sv-strand">${top_}</div>
-          <div class="sv-strand sv-rev">${bottom}</div>
+          <div class="sv-duplex">
+            <div class="sv-strand">${top_}</div>
+            <div class="sv-strand sv-rev">${bottom}</div>
+            ${breaks}
+          </div>
           <div class="sv-feats" style="height:${featHeight}px">${bars}</div>
           ${readRows}
         </div>

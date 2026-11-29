@@ -115,7 +115,38 @@ const state = {
   dirtyDocs: new Set(),          // doc paths with edits not yet saved
   cutters: null,                 // cached /cutters answer for the open design
   bands: [],                     // history colours: which piece made which stretch
+  armedCut: null,                // where a piece being picked off the map starts
+  //: The cut positions that stay lit: one while picking, both once picked.
+  picked: [],
+  //: Whether the single cutters are drawn alongside whatever a digest found.
+  showCutters: prefs.get("cutters", false),
 };
+
+/* The enzymes that cut this molecule exactly once, in the shape a map and
+   the sequence view draw cuts in. */
+const uniqueCutterSites = () =>
+  ((state.cutters && state.cutters["1"]) || [])
+    .filter((e) => !e.blocked)
+    .map((e) => ({ enzyme: e.enzyme, cut: e.cuts[0], crick: e.cricks[0] }));
+
+/* What a digest found, plus the single cutters when they are turned on.  A
+   site found both ways is one site, not two stacked on each other.
+
+   All of them are drawn at full strength.  Isoschizomers read the same six
+   bases and cut in different places -- NheI and BmtI four bases apart -- and
+   seeing both steps at once is how you tell what either of them does.  The
+   rest fades only once a cut is picked, which is the point at which one of
+   them is the one you mean. */
+function allCuts() {
+  const out = [...state.cuts];
+  if (state.showCutters) {
+    const held = new Set(out.map((c) => `${c.enzyme}@${c.cut}`));
+    for (const c of uniqueCutterSites()) {
+      if (!held.has(`${c.enzyme}@${c.cut}`)) out.push(c);
+    }
+  }
+  return out;
+}
 
 let sequenceView = null;
 
@@ -253,6 +284,8 @@ async function openDoc(path) {
   state.features = payload.features;
   state.primers = payload.primers;
   state.cuts = [];
+  state.armedCut = null;
+  state.picked = [];
   state.digest = null;
   state.predicted = null;
   state.amplicon = null;
@@ -276,6 +309,15 @@ async function openDoc(path) {
   setView(homeView(), false, false);
 
   $("#feature-filter").value = "";
+  /* The scan belongs to the molecule, so a new one needs its own -- quietly,
+     since the toggle was already on when the file was opened. */
+  if (state.showCutters) {
+    fetchCutters().then(() => {
+      if (!state.showCutters) return;
+      if (sequenceView) sequenceView.setCuts(allCuts());
+      renderMap();
+    }).catch(() => {});
+  }
   renderSelectionBar();
   renderHeader();
   renderMap();
@@ -305,6 +347,8 @@ async function loadSequence() {
       onAddPrimer: addPrimer,
       onContextMenu: sequenceMenu,
       onCopy: copySelection,
+      onCutPick: (position) => pickCut(
+        allCuts().find((c) => c.cut === position) || { cut: position, enzyme: "cut" }),
     });
     sequenceView.readPicker.addEventListener("change", (e) =>
       loadReadTrack(e.target.value));
@@ -396,7 +440,7 @@ function primerTrack() {
 
 function loadSequenceView() {
   sequenceView.load(
-    state.sequence, shown().filter((f) => f.type !== "primer_bind"), state.cuts);
+    state.sequence, shown().filter((f) => f.type !== "primer_bind"), allCuts());
   sequenceView.setPrimers(primerTrack());
 }
 
@@ -1619,12 +1663,16 @@ function drawMapInto(host, view) {
     amplicon: state.hoverSpan || state.amplicon,
     variants: state.variants,
     bands: state.bands,
+    armedCut: state.armedCut,
+    picked: state.picked,
+    onCut: pickCut,
   };
   const feats = shown();
+  const cuts = allCuts();
   if (view === "circular" && state.doc.circular) {
-    drawCircular(host, state.doc, feats, state.cuts, opts);
+    drawCircular(host, state.doc, feats, cuts, opts);
   } else {
-    drawLinear(host, state.doc, feats, state.cuts, opts);
+    drawLinear(host, state.doc, feats, cuts, opts);
   }
 }
 
@@ -1657,6 +1705,62 @@ function hideCard() {
 
 /* Hovering a fragment, a product or a gel band shows where it lies on the
    map.  Not in the sequence view: redrawing there would move the page. */
+/* A 1-based inclusive stretch of the molecule -- a digest fragment, a PCR
+   product, the piece between two cut sites -- made into the selection every
+   other panel already reads: copy, primer design, "cut out a fragment". */
+function selectSpan(start, end, label = "") {
+  if (!state.doc) return;
+  const length = state.doc.length;
+  const wraps = end < start;
+  selectRange(start - 1, wraps ? length : end, true);
+  if (wraps) {
+    /* A selection cannot cross the origin, but the arc can, so the piece is
+       at least drawn whole even where it cannot all be highlighted. */
+    state.amplicon = { start, end };
+    if (onMap()) renderMap();
+  }
+  const size = wraps ? length - start + 1 + end : end - start + 1;
+  toast(`${label ? `${label}: ` : ""}${size.toLocaleString()} bp selected`
+    + (wraps ? ", up to the origin" : ""));
+}
+
+/* Two cut sites bracket a piece of a plasmid, which is how one is named at
+   the bench -- "the AgeI-NheI fragment".  The first click says where the
+   piece starts and the second where it ends, so the pair can be adjacent
+   sites or have others between them.  Clicking the armed one again, or Esc,
+   puts it down. */
+function pickCut(cut) {
+  const first = state.armedCut;
+  if (first && first.cut === cut.cut) {
+    setPicked(null, []);
+    return;
+  }
+  if (!first) {
+    setPicked(cut, [cut.cut]);
+    toast(`${cut.enzyme} ${cut.cut.toLocaleString()} — now click the site `
+      + `at the other end`);
+    return;
+  }
+  /* Both ends stay lit while the piece between them is selected: that pair
+     is what the selection means, and an isoschizomer four bases off one of
+     them would otherwise read as one of its edges. */
+  setPicked(null, [first.cut, cut.cut]);
+  /* A cut is numbered by the base after it, so the piece between two of them
+     runs from the first one's base up to the one before the second's. */
+  const length = state.doc.length;
+  selectSpan(first.cut, ((cut.cut - 2 + length) % length) + 1,
+             `${first.enzyme}–${cut.enzyme}`);
+}
+
+/* ``armed`` is the cut a piece is being measured from, if any; ``picked``
+   is every cut that stays at full strength while the rest step back. */
+function setPicked(armed, picked) {
+  state.armedCut = armed;
+  state.picked = picked;
+  if (sequenceView) sequenceView.setPicked(armed ? armed.cut : null, picked);
+  if (onMap()) renderMap();
+}
+
 function linkSpan(node, start, end) {
   const show = (span) => {
     state.hoverSpan = span;
@@ -1664,6 +1768,8 @@ function linkSpan(node, start, end) {
   };
   node.addEventListener("mouseenter", () => show({ start, end }));
   node.addEventListener("mouseleave", () => show(null));
+  // Hovering showed you which piece it was; clicking is how you take it.
+  node.addEventListener("click", () => selectSpan(start, end));
 }
 
 function linkRows(selector) {
@@ -1788,6 +1894,7 @@ function renderSelectionBar() {
 }
 
 function clearSelection() {
+  if (state.picked.length) setPicked(null, []);
   if (!state.selection) return;
   state.selection = null;
   state.amplicon = null;
@@ -2096,7 +2203,7 @@ function replayStep(entry) {
   setView(homeView(), true, false);      // out of History, to where it shows
   if (marks.every((m) => m.start === m.end)) {
     state.cuts = marks.map((m) => ({ enzyme: m.label || "cut", cut: m.start }));
-    if (sequenceView) sequenceView.setCuts(state.cuts);
+    if (sequenceView) sequenceView.setCuts(allCuts());
     renderMap();
     toast(`Showing ${marks.length} cut${marks.length === 1 ? "" : "s"} from “${
       entry.action}”`);
@@ -2536,17 +2643,65 @@ const enzymeNames = () => $("#enzymes").value.split(/[\s,;]+/).filter(Boolean);
 
 /* The planning question is nearly always "what cuts this once?", and typing
    names from memory is a poor way to ask it. */
+/* Every enzyme cutting the open design once or twice.  Scanned once per
+   design and shared by the Cutters panel and the "Unique cutters" toggle:
+   it is a sweep of the whole commercial table, not something to repeat. */
+async function fetchCutters() {
+  if (state.cutters || !state.doc) return state.cutters;
+  const docId = state.doc.doc_id;
+  const data = await api(
+    `/doc/${encodeURIComponent(docId)}/cutters?max_sites=2`);
+  if (!state.doc || state.doc.doc_id !== docId) return null;   // moved on
+  state.cutters = data.by_count;
+  return state.cutters;
+}
+
+/* The single cutters, drawn on both maps and in the sequence view, so a
+   piece can be picked straight off the map without running a digest first. */
+async function toggleCutters() {
+  if (!needDoc()) return;
+  const button = $("#show-cutters");
+  state.showCutters = !state.showCutters;
+  prefs.set("cutters", state.showCutters);
+  syncCutterButton();
+  if (state.showCutters && !state.cutters) {
+    button.disabled = true;
+    button.textContent = "Scanning\u2026";
+    try {
+      await fetchCutters();
+    } catch (err) {
+      state.showCutters = false;
+      toast(err.message, "error");
+    }
+    button.disabled = false;
+    syncCutterButton();
+  }
+  if (sequenceView) sequenceView.setCuts(allCuts());
+  renderMap();
+  if (state.showCutters) {
+    const found = uniqueCutterSites().length;
+    toast(found
+      ? `${found} enzyme${found === 1 ? "" : "s"} cut${found === 1 ? "s" : ""} `
+        + `this once`
+      : "nothing cuts this exactly once");
+  }
+}
+
+function syncCutterButton() {
+  const button = $("#show-cutters");
+  if (!button) return;
+  button.classList.toggle("active", state.showCutters);
+  button.setAttribute("aria-pressed", String(state.showCutters));
+  button.textContent = "Unique cutters";
+}
+
 async function loadCutters() {
   if (!state.doc || !$("#cutters").open) return;
   const host = $("#cutters-out");
   if (!state.cutters) {
     host.innerHTML = `<div class="hint">Scanning for sites\u2026</div>`;
-    const docId = state.doc.doc_id;
     try {
-      const data = await api(
-        `/doc/${encodeURIComponent(docId)}/cutters?max_sites=2`);
-      if (!state.doc || state.doc.doc_id !== docId) return;   // moved on
-      state.cutters = data.by_count;
+      if (!await fetchCutters()) return;
     } catch (err) {
       host.innerHTML = `<div class="flash danger">${esc(err.message)}</div>`;
       return;
@@ -2593,7 +2748,8 @@ async function runDigest() {
   }
   state.digest = result;
   state.cuts = result.sites;
-  if (sequenceView) sequenceView.setCuts(state.cuts);
+  setPicked(null, []);
+  if (sequenceView) sequenceView.setCuts(allCuts());
   renderMap();
 
   const blocked = result.blocked.length
@@ -2866,6 +3022,9 @@ document.addEventListener("DOMContentLoaded", () => {
     if ($("#cutters").open && state.cutters) loadCutters();
   });
 
+  $("#show-cutters").onclick = () => toggleCutters();
+  syncCutterButton();
+
   document.querySelectorAll(".tab[data-source]").forEach((tab) => {
     tab.onclick = () => {
       if (!needDoc()) return;
@@ -2983,6 +3142,8 @@ document.addEventListener("DOMContentLoaded", () => {
       if (typing(e.target)) return e.target.blur();
       if (!$("#primer-dialog").hidden) return closePrimerDialog();
       if (!$("#clone-dialog").hidden) return closeCloneDialog();
+      // Putting down a half-picked pair before clearing what is selected.
+      if (state.armedCut) return setPicked(null, []);
       return clearSelection();
     }
     /* A shortcut that fires behind an open dialog acts on the document
