@@ -68,6 +68,18 @@ draws the files the design was assembled from, generation by generation, and
 **Show origins on the map** bands the construct in the colours of the parts
 that made it. **Copy as text** takes the whole record, primers included.
 
+**Unique cutters** puts every enzyme that cuts the molecule exactly once on
+both maps and in the sequence, labelled where it actually cuts rather than
+where it reads. In the sequence view each one is named above the bond it
+breaks and drawn as the step it makes between the two strands, so a 5' and a
+3' overhang read apart at a glance. Cut sites are click targets: click one and
+then another, and the stretch between them becomes the selection, ready to
+copy, design primers against or take into the cloning planner. The rest fade
+back while a piece is being picked and stay back once it is, so the two ends
+of the selection are the two you can see -- which is what tells isoschizomers
+apart, since NheI and BmtI read the same six bases and cut four apart. Esc
+lets the pair go. Rows in the digest and PCR tables select the same way.
+
 Coding sequences are translated beneath their bars. **Export** downloads the
 sequence as GenBank or FASTA and the map as SVG or PNG. Enzyme boxes suggest
 names as you type; the dividers between panes drag; dark mode follows the
