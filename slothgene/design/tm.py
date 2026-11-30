@@ -109,22 +109,41 @@ def _structure(kind: str, result) -> Structure:
     )
 
 
+#: primer3 refuses a thermodynamic alignment where every sequence is longer
+#: than this.  A cloning primer carrying a homology arm routinely is, and a
+#: structure check is advice -- it must not be what stops a PCR being run.
+THERMO_MAX = 60
+
+
+def _fit(sequence: str) -> str:
+    """The end of an oligo a structure check can still be run on.
+
+    The 3' end is the end that has to be free for the polymerase, so that is
+    the end kept.
+
+    shortcut: a tail longer than 60 nt is not examined, so a dimer formed
+    entirely between two long Gibson arms is missed; upgrade when a folding
+    library without primer3's length limit is worth the dependency.
+    """
+    return sequence.upper()[-THERMO_MAX:]
+
+
 def hairpin(sequence: str, **kw) -> Structure:
     if not HAVE_PRIMER3:
         return Structure("hairpin", False)
-    return _structure("hairpin", primer3.calc_hairpin(sequence.upper(), **kw))
+    return _structure("hairpin", primer3.calc_hairpin(_fit(sequence), **kw))
 
 
 def homodimer(sequence: str, **kw) -> Structure:
     if not HAVE_PRIMER3:
         return Structure("homodimer", False)
-    return _structure("homodimer", primer3.calc_homodimer(sequence.upper(), **kw))
+    return _structure("homodimer", primer3.calc_homodimer(_fit(sequence), **kw))
 
 
 def heterodimer(a: str, b: str, **kw) -> Structure:
     if not HAVE_PRIMER3:
         return Structure("heterodimer", False)
-    return _structure("heterodimer", primer3.calc_heterodimer(a.upper(), b.upper(), **kw))
+    return _structure("heterodimer", primer3.calc_heterodimer(_fit(a), _fit(b), **kw))
 
 
 def end_stability(a: str, b: str, **kw) -> Structure:
@@ -132,7 +151,7 @@ def end_stability(a: str, b: str, **kw) -> Structure:
     if not HAVE_PRIMER3:
         return Structure("end_stability", False)
     return _structure(
-        "end_stability", primer3.calc_end_stability(a.upper(), b.upper(), **kw)
+        "end_stability", primer3.calc_end_stability(_fit(a), _fit(b), **kw)
     )
 
 

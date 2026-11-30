@@ -388,7 +388,10 @@ def create_app(workspace_root: Path, bind: Optional[str] = None) -> FastAPI:
 
         @app.get("/")
         def index():
-            return FileResponse(STATIC / "index.html")
+            # Same reason as _FreshStatic: a cached page against fresh
+            # scripts is worse than either, because the two disagree.
+            return FileResponse(STATIC / "index.html",
+                                headers={"cache-control": "no-cache"})
 
     return app
 

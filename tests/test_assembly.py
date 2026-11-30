@@ -590,3 +590,74 @@ def test_a_feature_running_into_the_closing_homology_wraps_the_origin():
         == [(len(product) - 35, len(product)), (0, 25)]
     assert "slothgene_truncated" not in moved.qualifiers
     assert product.as_record("p").extract(moved) == last[-60:]
+
+
+def test_a_clean_gibson_is_not_reported_as_ambiguous():
+    """An arm sits at two ends because that pair is the junction.
+
+    Counting ends alone called every working assembly a hazard: a two-part
+    Gibson came back with four "alternative junction" risks, which were its
+    two junctions seen once per strand.  Warnings that fire on correct plans
+    are worse than none -- they teach you to skip reading them.
+    """
+    import random
+
+    from slothgene.assembly.ligation import Part
+    from slothgene.seq.coords import reverse_complement as rc
+    from slothgene.seq.dseq import Dseq
+
+    random.seed(3)
+    j = lambda n: "".join(random.choice("ACGT") for _ in range(n))
+    a, b, c = j(25), j(25), j(25)
+    part = lambda name, seq: Part(name=name, seq=Dseq.from_string(seq))
+
+    clean = gibson([part("vector", b + j(4000) + a),
+                    part("insert", a + j(600) + b)], min_homology=25)
+    assert [p.circular for p in clean.products] == [True]
+    assert clean.risks == [], [r.detail for r in clean.risks]
+
+    # ...but two inserts competing for the same arm still is one.
+    contested = gibson([part("vector", b + j(4000) + a),
+                        part("insert1", a + j(600) + b),
+                        part("insert2", a + j(700) + c)], min_homology=25)
+    assert contested.risks, "two parts starting with the same arm must be flagged"
+    said = " ".join(r.detail for r in contested.risks)
+    assert "insert1" in said and "insert2" in said, said
+
+    # ...and so is a part that fits either way round.
+    flippable = gibson([part("vector", a + j(4000) + a),
+                        part("insert", a + j(600) + rc(a))], min_homology=25)
+    assert flippable.risks, "an insert that can go in backwards must be flagged"
+
+
+def test_a_gibson_that_will_not_close_names_the_junction_that_fell_short():
+    """"They do not share 25 bp" is true of every pair and names none.
+
+    Trimming a primer to an orderable 60 nt takes the bases off the 5' tail,
+    which is the homology arm -- so one junction ends up a few bases short
+    while every other one is fine, and the plan has to say which.
+    """
+    import random
+
+    from slothgene.assembly.gibson import gibson
+    from slothgene.assembly.ligation import Part
+    from slothgene.seq.dseq import Dseq
+
+    random.seed(3)
+    j = lambda n: "".join(random.choice("ACGT") for _ in range(n))
+    good, short = j(30), j(22)          # one arm is fine, the other is not
+    backbone = good + j(900) + short
+    insert = short + j(400) + good
+
+    result = gibson([Part(name="backbone", seq=Dseq.from_string(backbone)),
+                     Part(name="insert", seq=Dseq.from_string(insert))],
+                    min_homology=25)
+    assert not result.products
+    said = " | ".join(result.warnings)
+    assert "share only 22 bp; 25 are needed" in said, said
+    assert "backbone" in said and "insert" in said
+
+    # ...and with the threshold the arm actually meets, it closes.
+    assert gibson([Part(name="backbone", seq=Dseq.from_string(backbone)),
+                   Part(name="insert", seq=Dseq.from_string(insert))],
+                  min_homology=20).products

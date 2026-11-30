@@ -342,3 +342,31 @@ def test_inverse_pcr_keeps_both_halves_of_what_it_opens():
     # The 3' half starts 50 bases into the reading frame; 50 % 3 == 2, so its
     # first whole codon is one base in.
     assert [q["codon_start"] for _, q in halves] == [2, "1"]
+
+
+def test_a_pcr_runs_with_primers_too_long_for_a_structure_check():
+    """A Gibson primer is routinely longer than primer3 will fold.
+
+    Its thermodynamic alignment refuses a pair where both oligos are over
+    60 nt, and the dimer check sits in the middle of pcr() -- so a pair of
+    real cloning primers made the whole simulation raise rather than warn.
+    """
+    from slothgene.design import tm as thermo
+    from slothgene.design.pcr import pcr
+    from slothgene.seq.coords import reverse_complement as rc
+
+    import random
+
+    random.seed(7)
+    template = "".join(random.choice("ACGT") for _ in range(2000))
+    forward = "A" * 40 + template[300:330]
+    reverse = "T" * 40 + rc(template[900:930])
+    assert len(forward) > 60 and len(reverse) > 60
+
+    for probe in (thermo.hairpin(forward), thermo.homodimer(forward),
+                  thermo.heterodimer(forward, reverse),
+                  thermo.end_stability(forward, reverse)):
+        assert probe.kind                       # it answered rather than raised
+
+    result = pcr(template, forward, reverse, circular=False)
+    assert [len(p) for p in result.products] == [40 + 630 + 40]

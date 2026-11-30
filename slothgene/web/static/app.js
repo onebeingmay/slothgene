@@ -50,6 +50,55 @@ function toast(message, kind = "") {
   }, kind === "error" ? 5200 : 2400);
 }
 
+/* What the page was loaded from.  A tool whose own files change while it is
+   open can be running yesterday's copy and look no different, so when the
+   tab comes back to the front it asks whether that is still what the server
+   has -- and says so once rather than quietly carrying on. */
+let loadedVersion = null;
+let versionNoticed = false;
+
+async function checkVersion() {
+  if (versionNoticed) return;
+  let report;
+  try {
+    report = await api("/version");
+  } catch {
+    return;                             // the server is down; not our news
+  }
+  /* An old server has no idea what this field is, which is itself the
+     answer: it is running code from before the field existed. */
+  if (report.server_stale === undefined) {
+    return staleNotice("the server is running code from before this page was "
+      + "built", "restart <code>slothgene serve</code>");
+  }
+  if (report.server_stale) {
+    return staleNotice("slothgene's code has changed since this server started",
+      "restart <code>slothgene serve</code> \u2014 reloading will not help, "
+      + "Python reads its code once");
+  }
+  if (loadedVersion === null) { loadedVersion = report.static; return; }
+  if (report.static !== loadedVersion) {
+    staleNotice("slothgene has been updated since this page was opened", null);
+  }
+}
+
+/* Said once, and it does not fade: it is about the thing you are looking at
+   rather than about something you just did. */
+function staleNotice(what, cure) {
+  versionNoticed = true;
+  const note = document.createElement("div");
+  note.className = "toast action";
+  note.innerHTML = `${esc(what)}; ${cure || "reload the page"}.`;
+  if (!cure) {
+    const button = document.createElement("button");
+    button.className = "ghost sm";
+    button.textContent = "Reload";
+    button.onclick = () => location.reload();
+    note.appendChild(button);
+  }
+  $("#toasts").appendChild(note);
+}
+
 /* A button that is working says so, and cannot be pressed twice. */
 async function busy(button, work) {
   if (!button) return work();
@@ -194,7 +243,44 @@ function fileRow(f) {
   if (state.dirtyDocs.has(f.path)) row.classList.add("dirty-file");
   /* A trace or a read set belongs to Sequencing, not to /api/open. */
   row.onclick = () => (f.openable ? openDoc(f.path) : openRead(f));
+  row.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    showMenu([
+      { header: f.path },
+      { label: "Delete\u2026", danger: true, action: () => deleteFile(f) },
+    ], event.clientX, event.clientY);
+  });
   return row;
+}
+
+/* Deleting is the one thing in here that cannot be taken back, so it says
+   what it is about to do and waits for an answer, rather than asking "are
+   you sure" about a file it has not named. */
+async function deleteFile(f) {
+  const open = state.doc && state.doc.path === f.path;
+  const edited = state.dirtyDocs.has(f.path);
+  if (!confirm(
+      `Delete ${f.path} from the workspace?\n\n`
+      + `This removes the file from disk and cannot be undone.`
+      + (edited ? `\n\nIt has edits that were never saved.` : "")
+      + (open ? `\n\nIt is the design you have open.` : ""))) return;
+  try {
+    await api("/file/delete", { path: f.path });
+  } catch (err) {
+    return toast(`Could not delete: ${err.message}`, "error");
+  }
+  state.dirtyDocs.delete(f.path);
+  const ws = await api("/workspace");
+  state.files = ws.files;
+  renderFiles();
+  loadAssemblyParts();
+  toast(`Deleted ${f.stem}`);
+  /* Whatever was on screen is a file that no longer exists; the next design
+     in the list is a better place to be than a view of nothing. */
+  if (open) {
+    const next = state.files.find((x) => x.openable);
+    if (next) openDoc(next.path); else location.reload();
+  }
 }
 
 function renderFiles() {
@@ -349,6 +435,8 @@ async function loadSequence() {
       onCopy: copySelection,
       onCutPick: (position) => pickCut(
         allCuts().find((c) => c.cut === position) || { cut: position, enzyme: "cut" }),
+      onPrimerOpen: showPrimer,
+      findHost: $("#findbar"),
     });
     sequenceView.readPicker.addEventListener("change", (e) =>
       loadReadTrack(e.target.value));
@@ -415,7 +503,7 @@ function primerTrack() {
       out.push({
         name: p.name, start: site.start, end: site.end, strand: site.strand,
         sequence: p.sequence, length: p.length, gc: p.gc, tm: site.tm,
-        annealed: site.annealed, mismatches: site.mismatches,
+        annealed: site.annealed, mismatches: site.mismatches, tail: site.tail,
         siteIndex: i + 1, siteCount: p.sites.length,
       });
     });
@@ -592,6 +680,45 @@ function closeCloneDialog() {
   $("#clone-dialog").hidden = true;
 }
 
+/* Pairs of the file's own oligos that bracket a region, newest first.
+
+   A primer pair designed for this construct names a region far better than
+   two numbers copied out of another panel: it is the thing that will
+   actually be ordered, and its ends are where the product really starts and
+   stops.  A forward and a reverse that both bind, read round the circle
+   from the forward one, bracket the span between them. */
+function primerSites(piece, strand) {
+  const out = [];
+  for (const primer of (piece.data && piece.data.primers) || []) {
+    for (const site of primer.sites || []) {
+      /* One clean site: an oligo that lands in three places does not name a
+         region, and picking which of them was meant is a different job. */
+      if (!site.mismatches && Math.sign(site.strand) === strand) {
+        out.push({ name: primer.name, site });
+      }
+    }
+  }
+  const once = out.filter(
+    (p) => out.filter((q) => q.name === p.name).length === 1);
+  return once.sort((a, b) => a.site.start - b.site.start);
+}
+
+/* The region two chosen oligos name, read from the one that primes forward
+   round to the one that primes back. */
+function spanFromPair(piece, forward, reverse) {
+  const length = piece.data && piece.data.length;
+  const f = primerSites(piece, 1).find((p) => p.name === forward);
+  const r = primerSites(piece, -1).find((p) => p.name === reverse);
+  if (!length || !f || !r) return null;
+  const from = f.site.start;
+  const to = r.site.end;
+  const amplified = ((to - from) % length + length) % length + 1;
+  return { from, to, amplified, removed: length - amplified };
+}
+
+/* The Type IIS enzyme the whole Golden Gate reaction runs on. */
+const ggEnzyme = () => ($("#cl-enzyme")?.value || "").trim() || "BsaI";
+
 /* Anything that opens as a molecule can be a piece: a gBlock or an amplicon
    usually arrives as a FASTA, which is not listed as a design. */
 const cloneSources = () => (state.files || []).filter((f) => f.openable);
@@ -601,8 +728,12 @@ function renderClonePieces() {
      is re-rendered on every keystroke it debounces.  Put the caret back. */
   const live = document.activeElement;
   const card = live && live.closest ? live.closest(".cl-piece") : null;
-  const keep = card ? {
-    i: card.dataset.i, cls: String(live.className).split(" ")[0],
+  /* Only a box worth putting the caret back into: a radio or an <svg> in the
+     card has no usable class name, and one pasted into a selector throws --
+     which used to leave the redrawn cards with none of their handlers. */
+  const cls = card ? String(live.className).split(" ")[0] : "";
+  const keep = /^[\w-]+$/.test(cls) ? {
+    i: card.dataset.i, cls,
     from: live.selectionStart, to: live.selectionEnd,
   } : null;
   const designs = cloneSources();
@@ -621,7 +752,9 @@ function renderClonePieces() {
       <div class="field-row cl-open">
         <label class="chk"><input type="radio" name="cl-open-${i}" value="cut"${
           piece.open === "cut" ? " checked" : ""}> ${
-          piece.role === "vector" ? "Cut with enzymes" : "Cut out a fragment"}</label>
+          cloneMethod === "golden_gate" ? `Release with ${esc(ggEnzyme())}`
+            : piece.role === "vector" ? "Cut with enzymes"
+            : "Cut out a fragment"}</label>
         <label class="chk"><input type="radio" name="cl-open-${i}" value="${
           piece.role === "vector" ? "pcr" : "amplify"}"${
           piece.open === "cut" ? "" : " checked"}> ${
@@ -639,6 +772,7 @@ function renderClonePieces() {
         ? `<div class="cl-chips">${cutterChips(piece)}</div>` : ""}
       <div class="cl-mini" data-i="${i}"></div>
       ${piece.open !== "cut" ? `
+      ${pairPicker(piece, i)}
       <div class="field-row">
         <label class="field sm">${piece.role === "vector" ? "Remove" : "Amplify"} from
           <input class="cl-from" type="number" min="1" value="${piece.remove[0]}"></label>
@@ -648,8 +782,14 @@ function renderClonePieces() {
           class="cl-flip"${piece.strand < 0 ? " checked" : ""}> reverse</label>`}
       </div>
       <div class="hint">${esc(pcrOpenNote(piece))}</div>` :
-        cloneMethod === "golden_gate" ? "" :
-        `<div class="cl-frags">${renderCloneFragments(piece, i)}</div>`}
+        /* Golden Gate cuts every part with the one Type IIS enzyme chosen for
+           the reaction, so there is nothing to choose per piece -- but the
+           mode still has to say that, rather than render an empty card. */
+        cloneMethod === "golden_gate"
+          ? `<div class="hint">The whole file goes in, and ${
+              esc(ggEnzyme())} releases the part from it. Its sites have to be
+              there already; if they are not, amplify the region instead.</div>`
+        : `<div class="cl-frags">${renderCloneFragments(piece, i)}</div>`}
     </div>`;
   }).join("");
 
@@ -701,6 +841,26 @@ function renderClonePieces() {
       to.oninput = edit;
     }
     mountPieceMap(row.querySelector(".cl-mini"), i);
+    const chose = (end) => (event) => {
+      const piece = clonePieces[i];
+      piece.pair = { ...(piece.pair || {}), [end]: event.target.value };
+      const span = spanFromPair(piece, piece.pair.forward, piece.pair.reverse);
+      if (span) {
+        /* An insert is what the pair amplifies; a vector is opened by taking
+           that region out, so its primers point the other way and the range
+           to remove is everything they do not amplify. */
+        const n = piece.data.length;
+        piece.remove = piece.role === "vector"
+          ? [(span.to % n) + 1, ((span.from - 2 + n) % n) + 1]
+          : [span.from, span.to];
+      }
+      renderClonePieces();
+      updateClonePlan();
+    };
+    const pf = row.querySelector(".cl-pf");
+    const pr = row.querySelector(".cl-pr");
+    if (pf) pf.onchange = chose("forward");
+    if (pr) pr.onchange = chose("reverse");
     const flip = row.querySelector(".cl-flip");
     if (flip) flip.onchange = () => {
       clonePieces[i].strand = flip.checked ? -1 : 1;
@@ -760,6 +920,36 @@ function refreshPieceCard(i) {
   if (box && box !== document.activeElement) box.value = piece.enzymes;
   bindPieceParts(row, i);
   return true;
+}
+
+/* Each end picked on its own.  Which oligo primes which way is a property
+   of where it lands, not of what it was called, so the two lists are built
+   from the binding sites -- and either can be chosen first. */
+function pairPicker(piece, i) {
+  const forwards = primerSites(piece, 1);
+  const reverses = primerSites(piece, -1);
+  if (!forwards.length && !reverses.length) return "";
+  const held = piece.pair || {};
+  const list = (cls, label, sites, chosen) => `<label class="field sm" style="flex:1">${
+    label}
+      <select class="${cls}"${sites.length ? "" : " disabled"}>
+        <option value="">${sites.length ? "\u2014 none \u2014"
+                                        : "none that bind this way"}</option>
+        ${sites.map((p) => `<option value="${esc(p.name)}"${
+          p.name === chosen ? " selected" : ""}>${esc(p.name)} \u00b7 ${
+          p.site.start.toLocaleString()}</option>`).join("")}
+      </select></label>`;
+  const span = spanFromPair(piece, held.forward, held.reverse);
+  const vector = piece.role === "vector";
+  return `<div class="field-row">
+    ${list("cl-pf", "Forward primer", forwards, held.forward)}
+    ${list("cl-pr", "Reverse primer", reverses, held.reverse)}
+  </div>
+  ${span ? `<div class="hint">${esc(held.forward)} \u00d7 ${esc(held.reverse)}
+    ${vector ? `leaves out ${span.removed.toLocaleString()} bp`
+             : `amplifies ${span.amplified.toLocaleString()} bp`}, filled in
+    below. The product is made with this pair, tails and all \u2014 pick
+    only one of them and a pair is designed instead.</div>` : ""}`;
 }
 
 /* Typing enzyme names from memory is the worst part of planning a cloning,
@@ -1181,6 +1371,10 @@ async function runClonePlan() {
         ? [] : p.enzymes.split(/[\s,]+/).filter(Boolean),
       remove: p.open === "pcr" ? p.remove : null,
       amplify: p.open === "amplify" ? p.remove : null,
+      /* Which oligos the region was named with, so the answer can show them
+         beside the pair it suggests. */
+      chosen_primers: p.open === "cut" ? []
+        : [(p.pair || {}).forward, (p.pair || {}).reverse].filter(Boolean),
     })),
   };
   $("#cl-run").disabled = true;
@@ -1193,6 +1387,14 @@ async function runClonePlan() {
     return;
   }
   $("#cl-run").disabled = false;
+  /* We asked about primers and the answer does not mention them at all --
+     not "none found", but no such field.  That is a server from before the
+     field existed, quietly dropping it, and no reload will change it. */
+  if (body.pieces.some((p) => (p.chosen_primers || []).length)
+      && data.chosen_primers === undefined) {
+    staleNotice("this server does not know about chosen primers",
+                "restart <code>slothgene serve</code> to see them");
+  }
   clonePlan = data;
   cloneProduct = 0;
   renderWorkbench();
@@ -1241,6 +1443,9 @@ function renderWorkbench() {
     ${(p.seams || []).map(seamCard).join("") || '<div class="empty">None.</div>'}
     ${(data.primers || []).length ? `<div class="cw-sub">Oligos to order</div>`
       + data.primers.map(oligoRow).join("") : ""}
+    ${(data.chosen_primers || []).length ? `<div class="cw-sub">Primers you chose</div>
+      <div class="hint">${chosenNote(data.chosen_primers)}</div>`
+      + data.chosen_primers.map(chosenRow).join("") : ""}
     ${notes}`;
 
   drawCircular($("#cl-map"),
@@ -1340,6 +1545,58 @@ function oligoRow(p) {
     <div class="oligo-seq">5\u2032-${body}-3\u2032</div></div>`;
 }
 
+/* What to say above the oligos the user named the region with.  An oligo
+   from the freezer may well already carry the arm this join needs -- plenty
+   of stored primers were ordered for exactly this construct -- so the one
+   thing not to do is assert that it does not. */
+function chosenNote(chosen) {
+  const tailed = chosen.filter((p) => ((p.sites || [])[0] || {}).tail).length;
+  const needs = cloneMethod === "gibson" ? "homology arm"
+    : cloneMethod === "golden_gate" ? "Type IIS overhang" : "restriction site";
+  const used = chosen.filter((p) => p.used);
+  if (used.length) {
+    return `The product was amplified with ${
+      used.map((p) => p.name).join(" and ")}, exactly as ${
+      used.length > 1 ? "they are" : "it is"} \u2014 whatever tail
+      ${used.length > 1 ? "they" : "it"} carr${used.length > 1 ? "y" : "ies"}
+      is the ${needs} this join gets, and nothing was added. Set a primer
+      back to \u2014 none \u2014 to have a pair designed instead.`;
+  }
+  if (!tailed) {
+    return `These named the region. They are in your freezer but carry no
+      ${needs}, so the pair above is what this join needs ordering.`;
+  }
+  return `These named the region. ${tailed === chosen.length ? "Both" : "One"}
+    already carr${tailed === 1 ? "ies" : "y"} a 5\u2032 tail, in orange below.
+    If that tail is the ${needs} this join wants, the pair above is a reorder
+    of oligos you already have \u2014 slothgene does not compare them for you.`;
+}
+
+/* An oligo the user already has.  Its tail, if it has one, is the part that
+   does not anneal to the template it was found on -- which is where a
+   cloning tail lives, so it is shown the same way a designed one is. */
+function chosenRow(p) {
+  const site = (p.sites || [])[0];
+  const tail = (site && site.tail) || "";
+  const body = tail
+    ? `<span class="o-tail" title="5\u2032 tail: does not anneal to this template"
+        >${esc(tail)}</span><span class="o-core" title="anneals to the template"
+        >${esc(p.sequence.slice(tail.length))}</span>`
+    : `<span class="o-core">${esc(p.sequence)}</span>`;
+  return `<div class="oligo chosen">
+    <div class="field-row"><b>${esc(p.name)}</b>
+      <span class="muted">${p.length} nt${site
+        ? ` \u00b7 ${site.start.toLocaleString()}\u2013${site.end.toLocaleString()} ${
+            site.strand > 0 ? "forward" : "reverse"} \u00b7 Tm ${site.tm}\u00b0C${
+            tail ? ` \u00b7 ${tail.length} nt 5\u2032 tail` : ""}`
+        : " \u00b7 does not bind this file"}</span>
+      <span class="spacer"></span>
+      <button class="ghost sm copy-oligo" data-seq="${esc(p.sequence)}"
+        data-name="${esc(p.name)}">Copy</button></div>
+    <div class="oligo-seq">5\u2032-${body}-3\u2032</div>
+    </div>`;
+}
+
 async function saveClonePlan() {
   if (!clonePlan) return;
   const name = $("#cl-name").value.trim() || `${state.doc.name}_assembly`;
@@ -1361,16 +1618,88 @@ async function saveClonePlan() {
 /* ---------- the primer dialog ---------- */
 
 let draftTimer = null;
+//: The oligo the dialog was opened about: the one Save writes back to.
+let editingPrimer = "";
 
-function openPrimerDialog({ sequence = "", name = "" } = {}) {
+function openPrimerDialog({ sequence = "", name = "", about = "",
+                            editing = "" } = {}) {
   if (!state.doc) return;
+  editingPrimer = editing;
   $("#pd-name").value = name;
   $("#pd-seq").value = (sequence || "").toUpperCase();
+  /* Opened about an oligo already on the design it is that oligo's window:
+     the edit goes back to that entry, and adding from it makes a variant,
+     which the server names apart. */
+  $("#pd-title").textContent = about || "New primer";
+  $("#pd-add").textContent = about ? "Add as a new primer" : "Add primer";
+  $("#pd-add").className = editing ? "ghost" : "";
+  $("#pd-save").hidden = !editing;
+  $("#pd-split").hidden = true;
+  paintPrimerBox(0);
   $("#primer-dialog").hidden = false;
   $("#pd-seq").focus();
-  $("#pd-seq").select();
+  // Select-all is for a box you are about to replace, not one you opened to
+  // read: on an oligo already on the design, one keystroke would wipe it.
+  if (about) $("#pd-seq").setSelectionRange(0, 0); else $("#pd-seq").select();
   checkDraft();
 }
+
+/* The oligo written out as the two things it is: the 5' bases that are not
+   on the template -- an overlap for Gibson, a restriction site, a tag -- and
+   the 3' stretch that anneals and sets the Tm.  Lower case for the annealed
+   part is the convention a cloning tool is read in. */
+function showPrimerSplit(sequence, site) {
+  const host = $("#pd-split");
+  const bases = (sequence || "").toUpperCase();
+  paintPrimerBox(site ? (site.tail || "").length : 0);
+  if (!bases || !site) { host.hidden = true; return; }
+  const tail = (site.tail || "").toUpperCase();
+  const annealed = bases.slice(tail.length);
+  host.hidden = false;
+  host.innerHTML = `<span class="muted">5\u2032 </span>`
+    + (tail ? `<span class="pd-tail">${esc(tail)}</span>` : "")
+    + `<span class="pd-anneal">${esc(annealed)}</span>`
+    + `<span class="muted"> 3\u2032</span>`
+    + `<span class="pd-note">${tail
+        ? `${tail.length} nt of 5\u2032 tail, not on the template \u2014 it ends `
+          + `up in the product; ${annealed.length} anneal`
+        : `all ${annealed.length} bases anneal; no tail`}</span>`;
+}
+
+/* An oligo already on the design, opened about itself. */
+function showPrimer(name) {
+  const primer = (state.primers || []).find((p) => p.name === name);
+  const arrow = primerTrack().find((p) => p.name === name);
+  const sequence = primer ? primer.sequence : (arrow && arrow.sequence);
+  if (!sequence) return;
+  openPrimerDialog({ sequence, name, about: name, editing: name });
+}
+
+/* How many 5' bases the last answer said were unaligned.  Typing moves the
+   boundary before the server has been asked again, so the box is repainted
+   at once with what we knew and again when the answer lands; between the
+   two it can be out by the characters just typed, never by more. */
+let tailLength = 0;
+
+function paintPrimerBox(length) {
+  if (length !== undefined) tailLength = length;
+  const box = $("#pd-seq");
+  const ghost = $("#pd-ghost");
+  if (!box || !ghost) return;
+  const bases = box.value;
+  const cut = Math.min(tailLength, bases.length);
+  ghost.innerHTML = (cut
+    ? `<span class="pd-tail">${esc(bases.slice(0, cut))}</span>` : "")
+    + esc(bases.slice(cut));
+  ghost.scrollTop = box.scrollTop;
+}
+
+/* Both ways out of the dialog write the same oligo, so neither is offered
+   for bases that are not one. */
+const allowPrimerWrite = (ok) => {
+  $("#pd-add").disabled = !ok;
+  $("#pd-save").disabled = !ok;
+};
 
 function closePrimerDialog() {
   $("#primer-dialog").hidden = true;
@@ -1395,10 +1724,10 @@ async function checkDraft() {
     } catch (err) {
       out.className = "pd-stats danger";
       out.textContent = err.message;
-      $("#pd-add").disabled = true;
+      allowPrimerWrite(false);
       return;
     }
-    $("#pd-add").disabled = report.length < 8;
+    allowPrimerWrite(report.length >= 8);
     const site = report.sites[0];
     const bits = [
       `${report.length}-mer`,
@@ -1416,6 +1745,7 @@ async function checkDraft() {
     }
     out.className = site ? "pd-stats" : "pd-stats warn";
     out.textContent = bits.join(" \u00b7 ");
+    showPrimerSplit(sequence, site);
   }, 220);
 }
 
@@ -1584,9 +1914,11 @@ function drawTrace(host, data, focus) {
 function onSequenceSelect(selection, designNow) {
   state.selection = selection;
   state.amplicon = { start: selection.start + 1, end: selection.end };
-  /* No redraw here: the sequence view already shows the selection, and
-     reloading it would scroll the pane out from under the pointer.  The map
-     picks the selection up when its tab is next shown. */
+  /* No redraw of the sequence view: it already shows the selection, and
+     reloading it would scroll the pane out from under the pointer.  A map
+     on screen -- which happens when the find box is used from one -- has to
+     be told, or the hit is selected somewhere nobody can see. */
+  if (onMap()) renderMap();
   renderSelectionBar();
   $("#design-range").value = `${selection.start + 1}-${selection.end}`;
   if (designNow) {
@@ -1925,6 +2257,8 @@ function setView(view, render = true, remember = true) {
     t.classList.toggle("active", t.dataset.view === view);
     t.setAttribute("aria-selected", String(t.dataset.view === view));
   });
+  // Nothing on the history tab is a sequence, so there is nothing to find.
+  $("#findbar").hidden = view === "history";
   if (render) renderMap();
   if (render && view === "history") renderHistory();
 }
@@ -3024,6 +3358,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
   $("#show-cutters").onclick = () => toggleCutters();
   syncCutterButton();
+  checkVersion();
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) checkVersion();
+  });
 
   document.querySelectorAll(".tab[data-source]").forEach((tab) => {
     tab.onclick = () => {
@@ -3112,11 +3450,13 @@ document.addEventListener("DOMContentLoaded", () => {
   $("#clone-dialog").addEventListener("click", (e) => {
     if (e.target.id === "clone-dialog") closeCloneDialog();
   });
-  $("#pd-seq").addEventListener("input", checkDraft);
+  $("#pd-seq").addEventListener("input", () => { paintPrimerBox(); checkDraft(); });
+  $("#pd-seq").addEventListener("scroll", () => paintPrimerBox());
   $("#pd-name").addEventListener("input", checkDraft);
   $("#pd-cancel").onclick = closePrimerDialog;
   $("#pd-rc").onclick = () => {
     $("#pd-seq").value = revcomp($("#pd-seq").value.trim().toUpperCase());
+    paintPrimerBox(0);
     checkDraft();
   };
   $("#pd-add").onclick = () => busy($("#pd-add"), async () => {
@@ -3125,6 +3465,22 @@ document.addEventListener("DOMContentLoaded", () => {
         sequence: $("#pd-seq").value.trim(),
         name: $("#pd-name").value.trim() || null,
       });
+      closePrimerDialog();
+    } catch (err) {
+      $("#pd-stats").className = "pd-stats danger";
+      $("#pd-stats").textContent = err.message;
+    }
+  });
+  $("#pd-save").onclick = () => busy($("#pd-save"), async () => {
+    try {
+      const result = await api("/primers/update", {
+        doc_id: state.doc.doc_id, name: editingPrimer,
+        sequence: $("#pd-seq").value.trim(),
+        rename: $("#pd-name").value.trim(),
+      });
+      markDirty(true);
+      await refreshAnnotation();
+      toast(`Saved ${result.primer.name}`);
       closePrimerDialog();
     } catch (err) {
       $("#pd-stats").className = "pd-stats danger";
@@ -3149,6 +3505,23 @@ document.addEventListener("DOMContentLoaded", () => {
     /* A shortcut that fires behind an open dialog acts on the document
        underneath it, which is never what was meant. */
     const dialogOpen = !$("#primer-dialog").hidden || !$("#clone-dialog").hidden;
+    /* Save means save the design, not the page.  There is nothing about
+       this page worth saving to disk, and a tool with unsaved edits is the
+       one place the reflex is strongest. */
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s" && !dialogOpen) {
+      e.preventDefault();
+      if (!state.doc) return;
+      if (!state.dirtyDocs.has(state.doc.path)) return toast("Nothing to save");
+      return saveDocument();
+    }
+    /* Find means find in the molecule, not in the page: the sequence is
+       megabases of text the browser never rendered, so its own find would
+       miss almost all of it. */
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f" && !dialogOpen) {
+      e.preventDefault();
+      if (state.doc && sequenceView) sequenceView.focusFind();
+      return;
+    }
     /* Copy means the selected bases.  The sequence view draws its own
        selection, so the browser has nothing of its own to copy there. */
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "c"
@@ -3165,7 +3538,6 @@ document.addEventListener("DOMContentLoaded", () => {
       $("#file-filter").select();
     } else if (e.key.toLowerCase() === "g" && state.doc) {
       e.preventDefault();
-      setView("sequence");
       if (sequenceView) sequenceView.focusFind();
     }
   });

@@ -8,6 +8,7 @@ half-open representation happens here and nowhere else.
 from __future__ import annotations
 
 import re
+import time
 from pathlib import Path
 
 from typing import List, Optional
@@ -22,7 +23,7 @@ from ..align.circular import align_circular
 from ..align.reads import align_read, coverage, variants_from_reads
 from ..align.track import build_tracks, pack_rows
 from ..align.variants import call_variants, summarise
-from ..assembly.gibson import gibson
+from ..assembly.gibson import MIN_HOMOLOGY, gibson
 from ..assembly.goldengate import golden_gate
 from ..assembly.ligation import Part, ligate
 from ..design import tm as thermo
@@ -299,6 +300,70 @@ def run_digest(request: Request, body: DigestRequest):
             ],
         },
     }
+
+
+#: When this process imported its code.  Python reads a module once, so a
+#: server left running is still executing whatever was on disk when it
+#: started -- however many times the browser is reloaded.
+_STARTED = time.time()
+
+
+@router.get("/version")
+def app_version():
+    """What the browser is running, and whether this process is current.
+
+    Two different kinds of stale, which look identical from the outside and
+    have different cures.  The page can be old, and a reload fixes it.  Or
+    the *server* can be old -- its Python was read at startup -- and then no
+    amount of reloading helps, because the new field the page is sending is
+    being dropped before anything sees it.
+    """
+    import hashlib
+    from pathlib import Path as _Path
+
+    static = _Path(__file__).parent / "static"
+    stamp = hashlib.sha256()
+    for name in sorted(p.name for p in static.iterdir() if p.is_file()):
+        stat = (static / name).stat()
+        stamp.update(f"{name}:{stat.st_mtime_ns}:{stat.st_size}".encode())
+
+    package = _Path(__file__).parent.parent
+    newest = max((p.stat().st_mtime for p in package.rglob("*.py")), default=0.0)
+    return {
+        "static": stamp.hexdigest()[:16],
+        # A source file newer than this process means the code on disk is not
+        # the code answering you.
+        "server_stale": newest > _STARTED,
+        "started": _STARTED,
+    }
+
+
+class DeleteFileRequest(BaseModel):
+    path: str
+
+
+@router.post("/file/delete")
+def delete_file(request: Request, body: DeleteFileRequest):
+    """Remove one file from the workspace.
+
+    There is no undo: the file is gone from disk, not moved aside.  The
+    client says so before asking for this, and the checks here are the ones
+    that cannot be left to it -- that the path is inside the workspace, and
+    that it is a file rather than a folder full of them.
+    """
+    ws = _workspace(request)
+    target = ws.resolve(body.path)          # 404s, and refuses to escape
+    if target.is_dir():
+        raise HTTPException(400, f"{body.path} is a folder, not a file")
+    try:
+        target.unlink()
+    except OSError as exc:
+        raise HTTPException(403, f"cannot delete {target.name}: "
+                                 f"{exc.strerror or exc}")
+    # Anything held open for it is now a copy of a file that is not there.
+    for key in [k for k, d in list(ws._cache.items()) if d.path == target]:
+        ws._cache.pop(key, None)
+    return {"deleted": body.path}
 
 
 @router.get("/doc/{doc_id:path}/cutters")
@@ -680,7 +745,7 @@ class AssembleRequest(BaseModel):
     method: str = "ligation"            # ligation | gibson | golden_gate
     enzymes: List[str] = []
     paths: List[str] = []               # other designs to assemble with
-    min_homology: int = 25
+    min_homology: int = MIN_HOMOLOGY
     dephosphorylate: bool = False       # CIP-treat the first fragment
 
 
@@ -1023,6 +1088,33 @@ def _relative(ws, doc) -> str:
     return doc.path.relative_to(ws.root).as_posix()
 
 
+def _write_design(record, target: Path, root: Path) -> Path:
+    """Write a design, saying why when the folder will not take it.
+
+    A folder that cannot be written to is an ordinary thing to meet -- a
+    synced drive, a copy off a share, a download that came over read-only --
+    and it is the one cause the user can actually do something about.  As a
+    500 it reads as a bug in the tool; named, it is a chmod.
+    """
+    from ..io import genbank
+
+    try:
+        return genbank.write(record, target)
+    except OSError as exc:
+        where = target.parent
+        try:
+            where = where.relative_to(root)
+        except ValueError:                  # outside the workspace: show it all
+            pass
+        folder = where.as_posix() if str(where) != "." else "the workspace"
+        if isinstance(exc, PermissionError):
+            raise HTTPException(
+                403, f"cannot write {target.name}: {folder} is read-only")
+        raise HTTPException(
+            409, f"cannot write {target.name} to {folder}: "
+                 f"{exc.strerror or exc}")
+
+
 def _origin_marks(product) -> List[dict]:
     """Which stretch of a product came from which piece, for the history's
     colours.  ``starts`` holds where each piece begins; the last one runs to
@@ -1093,7 +1185,7 @@ def save_product(request: Request, body: SaveProductRequest):
     lines += [f"{PRIMER_TAG} {p.name} = {p.sequence}" for p in record.primers
               if not genbank._primer_sites(p, record)]
     record.annotations["comment"] = "\n".join(lines + [NOTES_END])
-    genbank.write(record, target)
+    _write_design(record, target, ws.root)
     doc.note("saved an assembly product", target.name,
              oligos=getattr(doc, "planned_primers", None))
     return {"path": target.relative_to(ws.root).as_posix(), "length": len(record)}
@@ -1326,6 +1418,24 @@ def check_primer(request: Request, body: CheckPrimerRequest):
     return primer_json(Primer(name=body.name, sequence=sequence), doc.record)
 
 
+def _locate_primer(record, sequence: str, strand: int) -> tuple:
+    """Where a typed oligo lands on this template, and how to say so.
+
+    A typed oligo may carry a tail that is not on the template, so where it
+    sits has to be found rather than assumed.  ``start`` is 0-based and
+    ``end`` 1-based inclusive, which is what a Feature span wants.
+    """
+    n = len(record)
+    found = find_binding_sites(Primer(name="probe", sequence=sequence),
+                               record.sequence, circular=record.circular)
+    best = sorted(found, key=lambda s: (len(s.mismatches), -s.tm))[:1]
+    if not best:
+        return None, None, strand, "no binding site on this template"
+    start = best[0].anneal_start
+    end = (best[0].anneal_end - 1) % n + 1      # a site across the origin wraps
+    return start, end, best[0].strand, f"{start + 1}-{end}"
+
+
 @router.post("/primers/add")
 def add_primer(request: Request, body: AddPrimerRequest):
     """Turn a stretch of the sequence into a named primer on the design.
@@ -1340,22 +1450,10 @@ def add_primer(request: Request, body: AddPrimerRequest):
     strand = 1 if body.strand > 0 else -1
 
     if body.sequence:
-        # A typed oligo may carry a tail that is not on the template, so where
-        # it sits has to be found rather than assumed.
         sequence = _primer_sequence(body.sequence, "primer")
         if len(sequence) < 8:
             raise HTTPException(400, "a primer needs at least 8 bases")
-        from ..design.pcr import find_binding_sites
-        found = find_binding_sites(
-            Primer(name="probe", sequence=sequence), record.sequence,
-            circular=record.circular)
-        best = sorted(found, key=lambda s: (len(s.mismatches), -s.tm))[:1]
-        start = best[0].anneal_start if best else None
-        end = best[0].anneal_end if best else None
-        strand = best[0].strand if best else strand
-        if end is not None:
-            end = (end - 1) % n + 1         # a site across the origin wraps
-        where = (f"{start + 1}-{end}" if best else "no binding site on this template")
+        start, end, strand, where = _locate_primer(record, sequence, strand)
     else:
         if body.start is None or body.end is None:
             raise HTTPException(400, "give a region or a sequence")
@@ -1406,6 +1504,80 @@ def add_primer(request: Request, body: AddPrimerRequest):
             "gc": round(thermo.gc_content(primer.sequence), 3),
         },
         "feature": feature_json(feature, n) if feature else None,
+        "primer_count": len(record.primers),
+        "dirty": True,
+    }
+
+
+class EditPrimerRequest(BaseModel):
+    doc_id: str
+    name: str                           # the oligo as it is called now
+    sequence: str = ""                  # empty keeps the bases it has
+    rename: str = ""                    # empty keeps the name
+
+
+@router.post("/primers/update")
+def update_primer(request: Request, body: EditPrimerRequest):
+    """Change an oligo that is already on the design, in place.
+
+    Editing is not adding: the entry keeps its place in the list and its
+    arrow moves with it, instead of leaving a stale twin behind that a later
+    plan could still pick by name.
+    """
+    doc = _workspace(request).get(body.doc_id)
+    record = doc.record
+    n = len(record)
+    at = next((i for i, q in enumerate(record.primers) if q.name == body.name),
+              None)
+    if at is None:
+        raise HTTPException(404, f"{record.name} has no primer {body.name}")
+    old = record.primers[at]
+
+    name = (body.rename or body.name).strip() or body.name
+    if name != body.name and any(q.name == name for q in record.primers):
+        raise HTTPException(409, f"{record.name} already has a primer {name}")
+    sequence = _primer_sequence(body.sequence or old.sequence, "primer")
+    if len(sequence) < 8:
+        raise HTTPException(400, "a primer needs at least 8 bases")
+
+    moved = sequence != (old.sequence or "").upper()
+    start, end, strand, where = _locate_primer(record, sequence, 1)
+    record.primers[at] = Primer(
+        name=name, sequence=sequence, notes=old.notes,
+        # Where it used to land is not where it lands now, so a description
+        # that names the old coordinates would be a lie.
+        description=f"edited in slothgene, {where}" if moved else old.description,
+    )
+    # Its arrow carries the old name and the old span; both have to go even
+    # when only one of them changed, or the map shows the primer twice.
+    record.features = [
+        f for f in record.features
+        if not (f.name == body.name and f.type == "primer_bind")
+    ]
+    feature = None
+    if start is not None and end is not None:
+        feature = Feature.from_span(name, start, end, n, type="primer_bind",
+                                    strand=strand, color=PRIMER_COLOR)
+        feature.qualifiers["note"] = record.primers[at].description
+        record.features.append(feature)
+
+    if moved or name != body.name:
+        doc.note(
+            f"edited primer {body.name}",
+            ", ".join(
+                ([f"renamed to {name}"] if name != body.name else [])
+                + ([f"{len(sequence)} nt, {where}"] if moved else [])),
+            marks=([{"start": start + 1, "end": end, "label": name}]
+                   if start is not None and end is not None else None),
+        )
+    return {
+        "primer": {
+            "name": name, "sequence": sequence, "length": len(sequence),
+            "strand": strand, "tm": round(thermo.tm(sequence), 1),
+            "gc": round(thermo.gc_content(sequence), 3),
+        },
+        "feature": feature_json(feature, n) if feature else None,
+        "renamed_from": body.name if name != body.name else "",
         "primer_count": len(record.primers),
         "dirty": True,
     }
@@ -1553,6 +1725,10 @@ def cut_a_file(request: Request, body: FragmentsRequest):
              "overhang_type": r.enzyme.overhang_type}
             for r in queries.unique_cutters(record)
         ],
+        # The oligos the file already carries, with where they land: a pair
+        # designed for this construct names a region better than two numbers
+        # copied out of another panel do.
+        "primers": [primer_json(p, record) for p in record.primers],
     }
     if not record.circular:
         # A linear file can go in whole, and then these are the ends that
@@ -1601,6 +1777,11 @@ class ClonePiece(BaseModel):
     #: the chosen method needs added to the primers.
     amplify: Optional[List[int]] = None
     strand: int = 1                     # which way round the amplified piece goes
+    #: Names of oligos already on this file that the region was picked with.
+    #: A clean pair -- one priming each way, each landing in one place -- is
+    #: what the product is made with, tails and all; anything else is only
+    #: reported back beside the pair the planner designs.
+    chosen_primers: List[str] = []
 
 
 class CloneRequest(BaseModel):
@@ -1609,7 +1790,7 @@ class CloneRequest(BaseModel):
     pieces: List[ClonePiece]
     dephosphorylate: bool = False
     enzyme: str = "BsaI"                # the Type IIS enzyme, Golden Gate
-    min_homology: int = 25              # Gibson
+    min_homology: int = MIN_HOMOLOGY    # Gibson
 
 
 #: How much template each linearizing primer anneals to.
@@ -1707,11 +1888,19 @@ def _amplify_insert(record, span, strand, tails, cut_with, notes) -> tuple:
                  phosphate_5=False, origin="pcr")
     if strand < 0:
         piece = piece.reverse_complement()
-    if not cut_with:
-        return piece, primers
+    return _trim_tails(piece, record, cut_with, f"{start}-{end}"), primers
 
-    # Cutting the tails off is what turns the amplicon into a part with real
-    # sticky ends.
+
+def _trim_tails(piece, record, cut_with, where: str, *,
+                required: bool = True, notes: Optional[List[str]] = None):
+    """Cut the cloning tails off an amplicon, which is what gives it ends.
+
+    ``required`` is False for oligos the user chose: their tails are
+    whatever they are, and an amplicon without the method's sites on it is
+    a fact to report rather than a request to reject.
+    """
+    if not cut_with:
+        return piece
     amplicon = Record(seq=piece.seq, name=record.name,
                       features=list(piece.features))
     try:
@@ -1720,6 +1909,12 @@ def _amplify_insert(record, span, strand, tails, cut_with, notes) -> tuple:
         raise HTTPException(400, str(exc))
     middle = [f for f in cut.fragments if f.left_cut and f.right_cut]
     if not middle:
+        if not required:
+            if notes is not None:
+                notes.append(
+                    f"{', '.join(cut_with)} does not cut the {record.name} "
+                    f"product, so it goes in as it comes off the PCR")
+            return piece
         raise HTTPException(
             400, f"{', '.join(cut_with)} does not cut the tails off the "
                  f"{record.name} amplicon")
@@ -1728,14 +1923,81 @@ def _amplify_insert(record, span, strand, tails, cut_with, notes) -> tuple:
         # insert that looks right in a size list.
         raise HTTPException(
             400, f"{record.name} carries {len(middle) - 1} internal "
-                 f"{'/'.join(cut_with)} site(s) inside {start}-{end}; it "
+                 f"{'/'.join(cut_with)} site(s) inside {where}; it "
                  f"cannot go in this way until they are removed")
     chosen = middle[0]
     return Part(
         name=f"{record.name} PCR ({len(chosen):,} bp)",
         seq=chosen.seq, features=chosen.features,
         origin=chosen.left_cut.enzyme.name if chosen.left_cut else "pcr",
-    ), primers
+    )
+
+
+def _chosen_pair(record, piece):
+    """The two stored oligos a piece was named with, as (forward, reverse).
+
+    Which one is which is a property of where each lands, not of the order
+    they were picked in, so the strands decide.  Anything less than one
+    clean site each is not a pair this can amplify with, and the designed
+    pair is used instead.
+    """
+    if len(piece.chosen_primers) != 2:
+        return None
+    held = [next((q for q in record.primers if q.name == name), None)
+            for name in piece.chosen_primers]
+    if not all(held):
+        return None
+    roles = {}
+    for primer in held:
+        try:
+            sites = find_binding_sites(primer, record.sequence,
+                                       circular=record.circular)
+        except Exception:
+            return None
+        clean = [s for s in sites if not s.mismatches]
+        if len(clean) != 1:
+            return None
+        roles[clean[0].strand] = primer
+    if set(roles) != {1, -1}:
+        return None
+    return roles[1], roles[-1]
+
+
+def _amplify_with_primers(record, pair, *, strand: int = 1,
+                          longest: bool = False, cut_with=(), notes) -> tuple:
+    """Amplify with the oligos already on the file, exactly as they are.
+
+    A stored primer often already carries the arm or the site this cloning
+    needs -- it was ordered for this construct -- so designing a second pair
+    around the same region orders oligos the freezer already holds.  Nothing
+    is added here: what the primers say is what the product is.
+    """
+    forward, reverse = pair
+    result = pcr(record, forward.sequence, reverse.sequence,
+                 max_product=len(record))
+    if not result.products:
+        raise HTTPException(
+            400, f"no product: {forward.name} and {reverse.name} do not "
+                 f"amplify {record.name} together")
+    if len(result.products) > 1:
+        notes.append(
+            f"{len(result.products)} products from {forward.name} + "
+            f"{reverse.name} ("
+            + ", ".join(f"{len(q):,} bp" for q in result.products[:4])
+            + f"); the {'longest' if longest else 'shortest'} was used")
+    product = (max if longest else min)(result.products, key=len)
+    piece = Part(name=f"{record.name} PCR ({len(product):,} bp)",
+                 seq=product.as_dseq(), features=list(product.features),
+                 # A raw PCR product has no 5' phosphate, which is what stops
+                 # an opened vector closing on itself without an insert.
+                 phosphate_5=False, origin="pcr")
+    if strand < 0:
+        piece = piece.reverse_complement()
+    piece = _trim_tails(piece, record, cut_with,
+                        f"{forward.name} + {reverse.name}",
+                        required=False, notes=notes)
+    # Nothing to order: both oligos are already in the freezer.
+    return piece, []
 
 
 def _linearise_by_pcr(record, remove, notes) -> tuple:
@@ -2051,6 +2313,8 @@ def plan_clone(request: Request, body: CloneRequest):
 
     items: List = []                    # Part when cut, Record when whole
     primers: List[dict] = []
+    chosen_oligos: List[dict] = []      # the ones the user named the region with
+    used_names: set = set()             # ...and the ones that made a product
     notes: List[str] = []               # anything the primer design noticed
     pending: List = []                  # pieces amplified out of their donor
     cut_by: dict = {}                   # index -> (left enzyme, right enzyme)
@@ -2060,8 +2324,25 @@ def plan_clone(request: Request, body: CloneRequest):
         except Exception as exc:
             raise HTTPException(422, f"cannot read {piece.path}: {exc}")
 
+        # Whatever the plan ends up ordering, say what was picked and where
+        # it lands: it is the pair in the freezer, and worth seeing next to
+        # the pair being suggested.
+        for name in piece.chosen_primers[:4]:
+            held = next((q for q in record.primers if q.name == name), None)
+            if held is not None:
+                chosen_oligos.append({**primer_json(held, record),
+                                      "from": piece.path, "role": piece.role})
+
         if piece.remove:
-            part, made = _linearise_by_pcr(record, piece.remove, notes)
+            # A pair out of the freezer opens the vector itself; the long way
+            # round is the backbone, which is the whole point of inverse PCR.
+            pair = _chosen_pair(record, piece)
+            if pair:
+                part, made = _amplify_with_primers(
+                    record, pair, longest=True, notes=notes)
+                used_names.update(q.name for q in pair)
+            else:
+                part, made = _linearise_by_pcr(record, piece.remove, notes)
             items.append(part)
             primers.extend(made)
             continue
@@ -2113,8 +2394,17 @@ def plan_clone(request: Request, body: CloneRequest):
     for where, piece, record in pending:
         tails, cut_with = _cloning_tails(
             items, where, piece, body, cut_by, amplified)
-        built[where] = _amplify_insert(
-            record, piece.amplify, piece.strand, tails, cut_with, notes)
+        pair = _chosen_pair(record, piece)
+        if pair:
+            # The method's enzymes still trim the product where the chosen
+            # oligos happen to carry their sites; no tail is added to them.
+            built[where] = _amplify_with_primers(
+                record, pair, strand=piece.strand, cut_with=cut_with,
+                notes=notes)
+            used_names.update(q.name for q in pair)
+        else:
+            built[where] = _amplify_insert(
+                record, piece.amplify, piece.strand, tails, cut_with, notes)
     for where, (part, made) in built.items():
         items[where] = part
         primers.extend(made)
@@ -2127,11 +2417,13 @@ def plan_clone(request: Request, body: CloneRequest):
         seen[base] = seen.get(base, 0) + 1
         if seen[base] > 1:
             made["name"] = f"{base}_{seen[base]}"
+    for entry in chosen_oligos:
+        entry["used"] = entry["name"] in used_names
     doc.planned_primers = primers
     doc.planned_sources = [piece.path for piece in body.pieces[:8]]
 
     def answered(result: dict) -> dict:
-        return {**result, "primers": primers,
+        return {**result, "primers": primers, "chosen_primers": chosen_oligos,
                 "warnings": list(result.get("warnings", [])) + notes}
 
     if body.method == "gibson":
@@ -2171,6 +2463,7 @@ def plan_clone(request: Request, body: CloneRequest):
         "warnings": result.warnings + notes,
         "risks": [],
         "primers": primers,
+        "chosen_primers": chosen_oligos,
     }
 
 
@@ -2215,10 +2508,13 @@ def save_document(request: Request, body: SaveRequest):
         target.relative_to(ws.root)
     except ValueError:
         raise HTTPException(403, "refusing to write outside the workspace")
-    from ..io import genbank
     doc.note("saved a copy", target.name)
     _write_notes(doc)
-    genbank.write(doc.record, target)
+    try:
+        _write_design(doc.record, target, ws.root)
+    except HTTPException:
+        del doc.history[-1]             # it did not happen; do not claim it did
+        raise
     # Whatever was cached for that path is now a copy of an older file.  The
     # new mtime gives it a new id, so the stale one would otherwise sit in
     # the cache until it was evicted -- and be handed out by the file list.

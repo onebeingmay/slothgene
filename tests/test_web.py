@@ -1899,3 +1899,343 @@ def test_a_digest_reports_where_each_strand_breaks(tmp_path):
     assert sites["NheI"]["overhang_type"] == "5'"
     assert sites["SacI"]["overhang_type"] == "3'"
     assert sites["HincII"]["overhang_type"] == "blunt"
+
+
+def test_a_primers_tail_is_the_front_of_what_was_typed(tmp_path):
+    """The primer window splits an oligo at its tail, so the tail has to be
+    the front of it.
+
+    A Gibson overlap or a restriction site is added to the 5' end, where it
+    anneals to nothing and is carried into the product anyway.  Reported
+    from the other end -- or measured against the template rather than the
+    oligo -- the window would colour the wrong half, and the half it got
+    wrong is the half that decides where the product starts.
+    """
+    import random
+
+    from slothgene.seq.coords import reverse_complement as rc
+
+    random.seed(29)
+    plasmid = "".join(random.choice("ACGT") for _ in range(2400))
+    _write(tmp_path / "v.gb", "v", plasmid, circular=True)
+    overlap = "GGATCCGGAGGAGGA"                  # BamHI plus a Gly-Gly linker
+    forward = overlap + plasmid[600:624]
+    reverse = overlap + rc(plasmid[1200:1224])
+
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        doc_id = client.post("/api/open", json={"path": "v.gb"}).json()["doc_id"]
+        for name, sequence in (("tail_F", forward), ("tail_R", reverse)):
+            client.post("/api/primers/add", json={
+                "doc_id": doc_id, "sequence": sequence, "name": name})
+        held = {p["name"]: p for p in client.get(
+            f"/api/doc/{doc_id}/features").json()["primers"]}
+
+    for name, sequence in (("tail_F", forward), ("tail_R", reverse)):
+        primer = held[name]
+        assert primer["sequence"] == sequence
+        site = primer["sites"][0]
+        # Whichever way round it primes, the tail is the start of the oligo.
+        assert sequence.startswith(site["tail"]), (name, site)
+        # ...and the rest of it is what anneals, with nothing unaccounted for.
+        assert len(site["tail"]) + site["annealed"] == len(sequence), (name, site)
+        # It never runs past the overlap, though it can stop short of it: a
+        # tail whose last bases happen to match the template anneals there,
+        # and the window should say so rather than call them unaligned.
+        assert overlap.startswith(site["tail"]), (name, site)
+        assert len(site["tail"]) >= len(overlap) - 2, (name, site)
+    assert held["tail_F"]["sites"][0]["strand"] == 1
+    assert held["tail_R"]["sites"][0]["strand"] == -1
+
+
+def test_saving_into_a_read_only_folder_says_so(tmp_path):
+    """A folder that will not take a file is not a bug in the tool.
+
+    Plenty of real workspaces are read-only in places -- a synced drive, a
+    copy off a share -- and the save came back as a bare 500, which reads
+    as "slothgene is broken" rather than "chmod the folder".
+    """
+    import os
+    import stat
+    from urllib.parse import quote
+
+    folder = tmp_path / "from a share"
+    folder.mkdir()
+    _write(folder / "v.gb", "v", "ACGT" * 60, circular=True)
+
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        doc_id = client.post(
+            "/api/open", json={"path": "from a share/v.gb"}).json()["doc_id"]
+        client.post("/api/primers/add", json={
+            "doc_id": doc_id, "sequence": "ACGTACGTACGTACGTACGT", "name": "p1"})
+        os.chmod(folder, stat.S_IRUSR | stat.S_IXUSR)       # r-x, as it arrives
+        try:
+            refused = client.post("/api/doc/save", json={"doc_id": doc_id})
+            history = client.get(
+                f"/api/doc/{quote(doc_id, safe='')}/history").json()["history"]
+        finally:
+            os.chmod(folder, stat.S_IRWXU)                  # so tmp_path cleans up
+
+    assert refused.status_code == 403, refused.text
+    detail = refused.json()["detail"]
+    assert "v.slothgene.gb" in detail and "from a share" in detail, detail
+    assert "read-only" in detail, detail
+    # And it does not claim to have saved something it could not write.
+    assert not any(e["action"] == "saved a copy" for e in history), history
+
+
+def test_deleting_a_file_removes_it_and_refuses_to_leave_the_workspace(tmp_path):
+    """Delete is the one action in here with no undo, so its guards matter.
+
+    A path from the client is a request, not an instruction: it has to stay
+    inside the folder the app was pointed at, and a folder full of designs
+    is not something to unlink because a right-click landed on it.
+    """
+    from urllib.parse import quote
+
+    _write(tmp_path / "keep.gb", "keep", "ACGT" * 60, circular=True)
+    _write(tmp_path / "scrap.gb", "scrap", "TTGC" * 60, circular=True)
+    (tmp_path / "subfolder").mkdir()
+    outside = tmp_path.parent / "not-in-the-workspace.gb"
+    _write(outside, "outside", "AACC" * 60)
+
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        doc_id = client.post("/api/open", json={"path": "scrap.gb"}).json()["doc_id"]
+        escaping = client.post(
+            "/api/file/delete", json={"path": "../not-in-the-workspace.gb"})
+        folder = client.post("/api/file/delete", json={"path": "subfolder"})
+        missing = client.post("/api/file/delete", json={"path": "never.gb"})
+        gone = client.post("/api/file/delete", json={"path": "scrap.gb"})
+        listed = [f["path"] for f in client.get("/api/workspace").json()["files"]]
+        # The id of a file that is no longer there must not resurrect it.
+        reopened = client.get(f"/api/doc/{quote(doc_id, safe='')}/features")
+
+    assert escaping.status_code == 403, escaping.text
+    assert folder.status_code == 400, folder.text
+    assert missing.status_code == 404, missing.text
+    assert gone.status_code == 200, gone.text
+    assert outside.exists(), "a path outside the workspace was deleted"
+    assert (tmp_path / "subfolder").is_dir()
+    assert not (tmp_path / "scrap.gb").exists()
+    assert (tmp_path / "keep.gb").exists()
+    assert listed == ["keep.gb"], listed
+    assert reopened.status_code == 404, reopened.text
+
+def test_a_chosen_pair_makes_the_product_instead_of_a_designed_one(tmp_path):
+    """Oligos already in the freezer are usually there for this construct.
+
+    They were ordered with the arms this very join needs, so designing a
+    second pair around the same region orders tubes that are already in the
+    box -- and quietly builds a different product, 23 bp shorter in the case
+    this came from, with the flanking enzyme sites gone.
+    """
+    import random
+
+    from slothgene.seq.coords import reverse_complement as rc
+
+    random.seed(31)
+    j = lambda n: "".join(random.choice("ACGT") for _ in range(n))
+    vector = j(3000)
+    donor = j(4000)
+    _write(tmp_path / "vector.gb", "vector", vector, circular=True)
+    _write(tmp_path / "donor.gb", "donor", donor, circular=True)
+
+    # Opening the vector over 100-400 leaves it running vector[400:] +
+    # vector[:99], so those are the two ends the insert has to reach.
+    forward = vector[74:99] + donor[600:624]
+    reverse = rc(vector[400:425]) + rc(donor[1200:1224])
+
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        donor_id = client.post("/api/open", json={"path": "donor.gb"}).json()["doc_id"]
+        for name, seq in (("mine_F", forward), ("mine_R", reverse)):
+            client.post("/api/primers/add", json={
+                "doc_id": donor_id, "sequence": seq, "name": name})
+        saved = client.post(
+            "/api/doc/save", json={"doc_id": donor_id}).json()["path"]
+
+        doc_id = client.post("/api/open", json={"path": "vector.gb"}).json()["doc_id"]
+        body = {
+            "doc_id": doc_id, "method": "gibson", "min_homology": 25,
+            "pieces": [
+                {"path": "vector.gb", "role": "vector", "remove": [100, 400]},
+                {"path": saved, "role": "insert", "fragment": None,
+                 "amplify": [601, 1224], "chosen_primers": ["mine_F", "mine_R"]},
+            ]}
+        plan = client.post("/api/clone", json=body).json()
+
+        # Nothing was ordered for the insert: both its oligos already exist.
+        designed = {q["name"] for q in plan["primers"]}
+        assert designed == {"vector_FOR", "vector_REV"}, designed
+        assert all(q["used"] for q in plan["chosen_primers"])
+        # 25 + 624 + 25 of insert joined to 2,699 bp of opened vector, over
+        # the two 25 bp arms the chosen oligos carry.
+        assert [q["length"] for q in plan["products"]] == [3323], plan["products"]
+
+        # Half a pair is not a pair: the planner designs one, with the arms.
+        body["pieces"][1]["chosen_primers"] = ["mine_F"]
+        fallback = client.post("/api/clone", json=body).json()
+        assert any(q.get("tail") for q in fallback["primers"]), fallback["primers"]
+        assert not any(q["used"] for q in fallback["chosen_primers"])
+
+
+def test_the_app_reports_a_fingerprint_of_what_the_browser_runs(tmp_path):
+    """A tab open since yesterday looks exactly like one opened just now.
+
+    This tool rewrites its own static files while it is running, so the page
+    needs some way to notice that what it loaded is no longer what the
+    server has -- otherwise a feature that is there "does not work".
+    """
+    import time
+
+    from pathlib import Path as _Path
+
+    app = create_app(tmp_path)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        first = client.get("/api/version").json()["static"]
+        assert first and client.get("/api/version").json()["static"] == first
+
+        static = _Path(__file__).resolve().parent.parent / "slothgene/web/static"
+        marker = static / "app.js"
+        was = marker.stat().st_mtime_ns
+        try:
+            # a rebuild in place, as editing the file is
+            import os
+            os.utime(marker, ns=(was + 1_000_000_000, was + 1_000_000_000))
+            changed = client.get("/api/version").json()["static"]
+        finally:
+            os.utime(marker, ns=(was, was))
+
+    assert changed != first, "touching a served file must change the fingerprint"
+
+
+def test_a_server_running_older_code_than_the_disk_says_so(tmp_path, monkeypatch):
+    """Reloading the page cannot fix a server, and looks identical to a cure.
+
+    Python reads a module once, so a server left running keeps answering
+    with whatever was on disk when it started -- and a field added since is
+    dropped from the request before anything sees it, with no error.  That
+    is indistinguishable from "the feature does not work" unless the app
+    says which of the two is stale.
+    """
+    from slothgene.web import api as api_module
+
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        monkeypatch.setattr(api_module, "_STARTED", 0.0)        # started long ago
+        assert client.get("/api/version").json()["server_stale"] is True
+        monkeypatch.setattr(api_module, "_STARTED", 1e12)       # started just now
+        assert client.get("/api/version").json()["server_stale"] is False
+
+
+def test_an_unknown_field_from_a_newer_page_is_dropped_not_refused(tmp_path):
+    """Which is why the page has to ask, rather than wait to be told.
+
+    Pydantic ignores what it does not know, so a request from a newer page
+    is answered as if the field had never been sent.  Pinning it here says
+    the quiet failure is the framework's behaviour and not a bug to hunt.
+    """
+    from slothgene.web.api import ClonePiece
+
+    piece = ClonePiece(path="v.gb", a_field_added_next_year=["x"])
+    assert not hasattr(piece, "a_field_added_next_year")
+
+
+def test_the_page_and_its_scripts_are_both_served_no_cache(client):
+    """A cached page against fresh scripts disagree, and the page wins.
+
+    The scripts said ``no-cache`` and the page that loads them did not, so a
+    reload fetched new JavaScript into yesterday's HTML -- and the new code
+    went looking for elements that were not there.
+    """
+    for path in ("/", "/static/app.js"):
+        assert client.get(path).headers["cache-control"] == "no-cache", path
+
+
+def test_an_oligo_can_be_edited_in_place_rather_than_cloned(tmp_path):
+    """A typo in a primer should not leave two primers behind.
+
+    Re-adding a corrected oligo keeps the wrong one on the design under its
+    own name, where a cloning plan can still pick it; editing replaces the
+    entry, and moves its arrow with it.
+    """
+    import random
+
+    random.seed(11)
+    plasmid = "".join(random.choice("ACGT") for _ in range(2000))
+    _write(tmp_path / "p.gb", "p", plasmid, circular=True)
+
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        doc_id = client.post("/api/open", json={"path": "p.gb"}).json()["doc_id"]
+        client.post("/api/primers/add", json={
+            "doc_id": doc_id, "sequence": plasmid[100:130], "name": "typo"})
+
+        done = client.post("/api/primers/update", json={
+            "doc_id": doc_id, "name": "typo", "rename": "fixed",
+            "sequence": plasmid[700:730]})
+        assert done.status_code == 200, done.text
+        assert done.json()["renamed_from"] == "typo"
+
+        listed = client.get(f"/api/doc/{doc_id}/features").json()
+        assert [q["name"] for q in listed["primers"]] == ["fixed"]
+        assert listed["primers"][0]["sequence"] == plasmid[700:730]
+        assert listed["primers"][0]["sites"][0]["start"] == 701
+        # The arrow moved with it: no stale one left under the old name.
+        arrows = [f for f in listed["features"] if f["type"] == "primer_bind"]
+        assert [(f["name"], f["start"]) for f in arrows] == [("fixed", 701)]
+
+        # A name already taken, and a name that is not there at all.
+        client.post("/api/primers/add", json={
+            "doc_id": doc_id, "sequence": plasmid[300:330], "name": "other"})
+        clash = client.post("/api/primers/update", json={
+            "doc_id": doc_id, "name": "other", "rename": "fixed"})
+        assert clash.status_code == 409
+        missing = client.post("/api/primers/update", json={
+            "doc_id": doc_id, "name": "nobody", "rename": "x"})
+        assert missing.status_code == 404
+
+
+def test_a_plan_closes_on_the_20_bp_arm_hifi_actually_needs(tmp_path):
+    """The planner used to insist on 25 bp while the engine asked for 20.
+
+    An oligo trimmed to an orderable length loses the bases off its 5' tail,
+    which is the arm -- so a perfectly good assembly was refused over three
+    bases that NEB HiFi does not need.
+    """
+    import random
+
+    from slothgene.seq.coords import reverse_complement as rc
+
+    random.seed(31)
+    j = lambda n: "".join(random.choice("ACGT") for _ in range(n))
+    vector = j(3000)
+    donor = j(4000)
+    _write(tmp_path / "vector.gb", "vector", vector, circular=True)
+    _write(tmp_path / "donor.gb", "donor", donor, circular=True)
+
+    # 22 bp arms: under the old 25, over the 20 HiFi is specified for.
+    forward = vector[77:99] + donor[600:624]
+    reverse = rc(vector[400:422]) + rc(donor[1200:1224])
+
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        donor_id = client.post("/api/open", json={"path": "donor.gb"}).json()["doc_id"]
+        for name, seq in (("mine_F", forward), ("mine_R", reverse)):
+            client.post("/api/primers/add", json={
+                "doc_id": donor_id, "sequence": seq, "name": name})
+        saved = client.post(
+            "/api/doc/save", json={"doc_id": donor_id}).json()["path"]
+
+        doc_id = client.post("/api/open", json={"path": "vector.gb"}).json()["doc_id"]
+        pieces = [
+            {"path": "vector.gb", "role": "vector", "remove": [100, 400]},
+            {"path": saved, "role": "insert", "fragment": None,
+             "amplify": [601, 1224], "chosen_primers": ["mine_F", "mine_R"]},
+        ]
+        # No min_homology given: whatever the planner defaults to is the test.
+        plan = client.post("/api/clone", json={
+            "doc_id": doc_id, "method": "gibson", "pieces": pieces}).json()
+        assert [q["length"] for q in plan["products"]] == [3323], plan["warnings"]
+
+        # ...and asking for 25 still refuses it, saying which junction and why.
+        strict = client.post("/api/clone", json={
+            "doc_id": doc_id, "method": "gibson", "min_homology": 25,
+            "pieces": pieces}).json()
+        assert not strict["products"]
+        assert "share only 22 bp; 25 are needed" in " | ".join(strict["warnings"])

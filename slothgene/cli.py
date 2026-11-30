@@ -49,7 +49,10 @@ def main(argv=None) -> int:
                      help="cut each part with these first (ligation)")
     asm.add_argument("--gibson", action="store_true",
                      help="join by terminal homology instead")
-    asm.add_argument("--homology", type=int, default=25)
+    # Resolved where gibson is imported, so --help does not pay for
+    # loading the assembly stack.
+    asm.add_argument("--homology", type=int, default=None,
+                     help="bases of shared end each junction needs")
 
     ann = sub.add_parser("annotate", help="annotate a design from the database")
     ann.add_argument("path")
@@ -183,7 +186,7 @@ def main(argv=None) -> int:
         return 0
 
     if args.command == "assemble":
-        from .assembly.gibson import gibson
+        from .assembly.gibson import MIN_HOMOLOGY, gibson
         from .assembly.ligation import Part, ligate
         from .enzymes.digest import digest as _digest
 
@@ -209,7 +212,7 @@ def main(argv=None) -> int:
                   f"{part.right.kind}{part.right.bases}")
 
         if args.gibson:
-            result = gibson(parts, min_homology=args.homology)
+            result = gibson(parts, min_homology=args.homology or MIN_HOMOLOGY)
             products, warnings, risks = result.circular, result.warnings, result.risks
         else:
             ligation = ligate(parts)

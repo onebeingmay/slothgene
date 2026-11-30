@@ -29,6 +29,8 @@ from ..seq.feature import Feature, Segment, reframe
 from ..seq.record import Record
 from .ligation import MAX_FRAGMENTS, Part, Product
 
+#: NEB HiFi assembles from 15-20 bp of shared end; 20 is the shortest
+#: arm worth designing, and the shortest worth accepting.
 MIN_HOMOLOGY = 20
 MAX_HOMOLOGY = 80
 MIN_JUNCTION_TM = 48.0          # HiFi assembly wants the arms to anneal
@@ -93,6 +95,40 @@ def find_overlap(
     return 0
 
 
+#: How short an overlap is still worth naming when nothing closed.  Below
+#: this a match between two random ends is unremarkable.
+NEAR_MISS = 10
+
+
+def _near_misses(parts: Sequence[Part], min_homology: int) -> List[str]:
+    """Which ends nearly met, for a set of fragments that would not close.
+
+    "They do not share 25 bp" is true of every pair that failed and names
+    none of them.  What you need is which junction fell short and by how
+    much: an arm trimmed to an orderable oligo length is short by a few
+    bases at one end, not broken at all of them.
+    """
+    found: List[tuple] = []
+    for up in parts:
+        for down in parts:
+            if up is down:
+                continue
+            for turned, seq in (
+                (False, down.seq.watson),
+                (True, reverse_complement(down.seq.watson)),
+            ):
+                size = find_overlap(up.seq.watson, seq, min_homology=NEAR_MISS,
+                                    max_homology=min_homology - 1)
+                if size:
+                    found.append((size, up.name, down.name, turned))
+    found.sort(reverse=True)
+    return [
+        f"{up} \u2192 {down}{' (reverse)' if turned else ''} share only "
+        f"{size} bp; {min_homology} are needed"
+        for size, up, down, turned in found[:3]
+    ]
+
+
 def _repeat_risks(
     parts: Sequence[Part], min_homology: int, max_homology: int = MAX_HOMOLOGY
 ) -> List[MisassemblyRisk]:
@@ -102,30 +138,39 @@ def _repeat_risks(
     every part on both strands at the arm length finds the cases where it does
     not -- which, for a plasmid full of tandem operators, is the normal case.
     """
-    index: Dict[str, List[str]] = {}
+    starts: Dict[str, List[str]] = {}
+    ends: Dict[str, List[str]] = {}
     for part in parts:
         for strand_name, seq in (
             (part.name, part.seq.watson),
             (f"{part.name} (reverse)", reverse_complement(part.seq.watson)),
         ):
-            for end_name, probe in (
-                ("start", seq[:min_homology]), ("end", seq[-min_homology:]),
+            for into, probe in (
+                (starts, seq[:min_homology]), (ends, seq[-min_homology:]),
             ):
                 if len(probe) < min_homology:
                     continue
-                index.setdefault(probe, []).append(f"{strand_name} {end_name}")
+                into.setdefault(probe, []).append(strand_name)
 
     risks: List[MisassemblyRisk] = []
-    for probe, places in index.items():
-        if len(places) > 1:
-            risks.append(
-                MisassemblyRisk(
-                    "alternative_junction",
-                    f"the {min_homology} bp arm {probe} appears at "
-                    f"{len(places)} ends: {', '.join(places[:4])}",
-                    probe,
-                )
+    # An arm joins the part that ends with it to the part that starts with
+    # it, so of course it is at two ends: that pair IS the junction, and
+    # counting ends alone calls every working assembly ambiguous.  What makes
+    # it ambiguous is having more than one way to make that join -- another
+    # part starting with the same arm, or another ending with it.
+    for probe in set(starts) | set(ends):
+        after, before = starts.get(probe, []), ends.get(probe, [])
+        if len(after) * len(before) <= 1:
+            continue
+        risks.append(
+            MisassemblyRisk(
+                "alternative_junction",
+                f"the {min_homology} bp arm {probe} can join "
+                f"{len(after) * len(before)} different ways: after "
+                f"{' or '.join(before[:3])}, before {' or '.join(after[:3])}",
+                probe,
             )
+        )
 
     # An arm that also occurs INTERNALLY invites the reaction to skip
     # material. The qualifier matters: every arm necessarily appears at the end
@@ -362,9 +407,11 @@ def gibson(
             )
 
     if not products:
+        close = _near_misses(resolved, min_homology)
         warnings.append(
             f"no circular product: the fragments do not share {min_homology} bp "
             f"of terminal homology all the way round"
+            + (" \u2014 " + "; ".join(close) if close else "")
         )
     elif len(products) > 1:
         warnings.append(

@@ -20,7 +20,7 @@
   <button id="export" class="ghost sm" aria-haspopup="menu"
           title="Download the sequence or the map">Export &#9662;</button>
   <button id="save-doc" class="sm" hidden
-          title="Writes a .slothgene.gb beside the original; the original is never changed">
+          title="Writes a .slothgene.gb beside the original; the original is never changed (⌘S)">
     Save a copy</button>
 </header>
 <div id="progress" class="progress" hidden></div>
@@ -46,6 +46,13 @@
         <button class="tab" data-view="sequence" role="tab">Sequence</button>
         <button class="tab" data-view="history" role="tab">History</button>
       </div>
+      <span class="sv-find" id="findbar">
+        <input type="search" class="sv-find-input" autocomplete="off"
+          spellcheck="false" aria-label="Go to a position or find a sequence"
+          placeholder="Find: position, range, bases or feature"
+          title="A position, a range, bases (IUPAC codes allowed, both strands) or a feature name. Enter for the next match, Shift+Enter for the previous.">
+        <span class="sv-find-count muted"></span>
+      </span>
       <span class="spacer"></span>
       <div class="seg-group">
         <span class="muted seg-label">Enzymes</span>
@@ -248,16 +255,21 @@
       <input type="text" id="pd-name" placeholder="named after the design"></label>
     <div class="pd-seq">
       <span class="muted">5&prime;</span>
-      <textarea id="pd-seq" rows="3" spellcheck="false"
-                aria-label="Primer sequence" placeholder="paste or edit the oligo"></textarea>
+      <div class="pd-box">
+        <div id="pd-ghost" class="pd-ghost" aria-hidden="true"></div>
+        <textarea id="pd-seq" rows="3" spellcheck="false"
+                  aria-label="Primer sequence" placeholder="paste or edit the oligo"></textarea>
+      </div>
       <span class="muted">3&prime;</span>
     </div>
+    <div id="pd-split" class="pd-split" hidden aria-label="Which bases anneal"></div>
     <div id="pd-stats" class="pd-stats muted">&mdash;</div>
     <div class="pd-actions">
       <button id="pd-rc" class="ghost">Reverse complement</button>
       <span class="spacer"></span>
       <button id="pd-cancel" class="ghost">Cancel</button>
       <button id="pd-add">Add primer</button>
+      <button id="pd-save" hidden>Save changes</button>
     </div>
   </div>
 </div>

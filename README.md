@@ -39,24 +39,44 @@ slothgene db fetch   fpbase                # + 950 fluorescent proteins
 
 In the sequence view, drag across bases to select, then **+ primer** to store an
 oligo on the design or **Design primers here** to run Primer3 on that range.
+Double-clicking an oligo opens its own window, which writes it out as the two
+things it usually is: a 5' tail that is not on the template -- a Gibson
+overlap, a restriction site, a tag -- and the 3' stretch that anneals and
+sets the Tm. The split follows the box as you edit, so an overlap can be
+designed and read at the same time. **Save changes** writes the name and the
+bases back to that oligo, keeping its place in the list and moving its arrow
+with it; **Add as a new primer** keeps the original and stores a variant
+beside it.
 Pick a results folder from the **reads** menu to draw sequencing beneath the
 reference; click a base to see its chromatogram.
 
-The box above the sequence takes a position (`1200`), a range (`300-420`),
-bases (`GAATTC`, IUPAC codes allowed, both strands) or a feature name; Enter
-steps through the matches. Clicking a feature on a map or in the table selects
-what it covers in every view. Shortcuts: `/` filters the file list, `g` jumps to
-the find box, `Esc` clears the selection, and copy copies the selected bases.
+The find box in the toolbar works in all three views and takes a position
+(`1200`), a range (`300-420`), bases (`GAATTC`, IUPAC codes allowed, both
+strands) or a feature name; Enter steps through the matches, Shift+Enter goes
+back. A hit is selected, so the circular and linear maps highlight it too.
+Clicking a feature on a map or in the table selects what it covers in every
+view. Shortcuts: find opens the box, `/` filters the file list, `g` also jumps
+to the find box, `Esc` clears the selection, copy copies the selected bases,
+and save writes the copy.
 Edits such as new primers stay in memory until **Save a copy** writes a
-`.slothgene.gb` beside the original.
+`.slothgene.gb` beside the original. Right-clicking a file in the list
+offers to delete it, which names the file and says there is no undo first.
 
 **Plan a cloning…** opens a workbench that takes its parts from several files
 at once: cut a backbone and an insert with restriction enzymes, join them by
 Gibson, or release them with a Type IIS enzyme for Golden Gate. A backbone with
 no site where you need one can be opened by inverse PCR instead, and the
 primers for any amplified piece come back with the tails that method needs
-already on them. Clicking a feature on a part's map is how you say which piece
-you mean. The preview draws every junction as a duplex with its overhangs, says
+already on them. A region can be named by two numbers or by the oligos the
+file already carries: pick a forward and a reverse and the range fills
+itself, read as what they amplify for an insert and as what they leave out
+for a backbone. Which list an oligo appears in follows where it binds, not
+what it was named. A complete pair is then what the product is made with --
+tails and all, so a primer already carrying its homology arm is used rather
+than reordered, and nothing is added to it. Pick only one of the two and a
+pair is designed instead, with the tails the method needs; either way both
+are listed, with where each lands. Clicking a feature on a part's map is how
+you say which piece you mean. The preview draws every junction as a duplex with its overhangs, says
 whether two coding sequences meet in one reading frame, and colours which
 stretch of the product came from which part. A planned product can be saved as
 a design of its own, carrying its primers and its parentage with it.

@@ -61,11 +61,15 @@ const TYPE_COLOR = {
 
 export class SequenceView {
   constructor(host, { onSelect, onReadClick, onAddPrimer, onContextMenu, onCopy,
-                      onCutPick } = {}) {
+                      onCutPick, onPrimerOpen, findHost } = {}) {
     this.host = host;
+    /* The find box lives outside this view when the app wants it on screen
+       in the map views too; searching is about the molecule, not the pane. */
+    this.findHost = findHost || host;
     this.onSelect = onSelect || (() => {});
     this.onReadClick = onReadClick || (() => {});
     this.onCutPick = onCutPick || (() => {});
+    this.onPrimerOpen = onPrimerOpen || (() => {});
     this.onAddPrimer = onAddPrimer || (() => {});
     this.onContextMenu = onContextMenu || (() => {});
     this.onCopy = onCopy || (() => {});
@@ -99,13 +103,6 @@ export class SequenceView {
     this.host.innerHTML = `
       <div class="sv-toolbar">
         <span class="sv-pos muted" title="Position under the pointer">—</span>
-        <span class="sv-find">
-          <input type="search" class="sv-find-input" autocomplete="off"
-            spellcheck="false" aria-label="Go to a position or find a sequence"
-            placeholder="Go to: position, range, bases or feature  ( g )"
-            title="A position, a range, bases (IUPAC codes allowed, both strands) or a feature name. Enter for the next match, Shift+Enter for the previous.">
-          <span class="sv-find-count muted"></span>
-        </span>
         <label class="muted">reads
           <select class="sv-reads"><option value="">none</option></select></label>
         <span style="flex:1"></span>
@@ -137,8 +134,8 @@ export class SequenceView {
     this.primerF = this.host.querySelector(".sv-primer-f");
     this.primerR = this.host.querySelector(".sv-primer-r");
     this.copyButton = this.host.querySelector(".sv-copy");
-    this.findInput = this.host.querySelector(".sv-find-input");
-    this.findCount = this.host.querySelector(".sv-find-count");
+    this.findInput = this.findHost.querySelector(".sv-find-input");
+    this.findCount = this.findHost.querySelector(".sv-find-count");
 
     this.copyButton.addEventListener("click", () => {
       if (this.selection) this.onCopy(this.selection);
@@ -221,6 +218,15 @@ export class SequenceView {
       if (!info) return;              // nothing of ours: leave the page menu
       e.preventDefault();
       this.onContextMenu(info, e.clientX, e.clientY);
+    });
+
+    /* A second click on an oligo opens it: the arrow says where it lands,
+       its own window says what it is made of. */
+    this.rows.addEventListener("dblclick", (e) => {
+      const arrow = e.target.closest("[data-primer]");
+      if (!arrow) return;
+      e.preventDefault();
+      this.onPrimerOpen(arrow.dataset.primer);
     });
 
     this.rows.addEventListener("click", (e) => {
@@ -750,9 +756,11 @@ export class SequenceView {
           p.primer.length ? `${p.primer.length}-mer` : "",
           p.primer.gc !== undefined ? `${Math.round(p.primer.gc * 100)}% GC` : "",
           p.primer.tm ? `Tm ${p.primer.tm}\u00b0C over ${p.primer.annealed} annealed bases` : "",
+          p.primer.tail ? `${p.primer.tail.length} nt 5' tail, not on the template` : "",
           p.primer.mismatches ? `${p.primer.mismatches} mismatch(es)` : "",
           p.primer.siteCount > 1 ? `binding site ${p.primer.siteIndex}/${p.primer.siteCount}` : "",
           `${span} ${forward ? "forward" : "reverse"}`,
+          "double-click to open it",
         ].filter(Boolean).join("\n");
         return `<div class="sv-primer${forward ? "" : " rev"}"
           style="left:${left}%;width:${width}%;top:${(p.lane || 0) * 16}px"
